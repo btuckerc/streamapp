@@ -143,7 +143,7 @@ Readings:
 
 For a Linux host running all three offline tools, use Python 3.9+ and
 Blood 0.0.23 on PATH. Supply trusted, pinned source trees and an output
-in an existing directory outside all three trees. The builder loads native
+in an existing directory outside every supplied tree. The builder loads native
 code to check symbols, so use the same trust standard as for running each
 tool. From the StreamApp root, adjust the two external paths below.
 
@@ -171,14 +171,39 @@ Use each project's Python environment for its tests. Each variable is
 independent. Unset it to restore that tool's normal behavior or point it
 back to a standalone build. No application build or installation changes.
 
-The builder combines the three single-file modules in a fixed order using
+To include Photo Caliper, Synth Analyzer or both, add the corresponding
+source flags. This example uses the same paths and scratch directory as
+above. For a single analyzer, omit the other flag and its export.
+
+```sh
+python3 -IB scripts/build-media.py --streamapp "$PWD" --winstream "$winstream" \
+  --twitch-dvr "$twitch" --photo-caliper /path/to/photo-caliper \
+  --synth-analyzer /path/to/synth-analyzer --output "$scratch/media.so" || exit 1
+export PHOTO_CALIPER_BLOOD="$scratch/media.so"
+export SYNTH_ANALYZER_BLOOD="$scratch/media.so"
+```
+
+Use an absolute library path. Restart consumers after replacing the file
+and run each selected project's tests with its variable set. Including a
+module leaves that project's runtime opt-in and fallback unchanged.
+
+The builder combines the selected single-file modules in a fixed order using
 a temporary package and fresh database, local toolchain, generic CPU and
 release optimization for size. Keep each package's literal FFI list in
 sync with its source annotations. Additional exports are included automatically.
 All functions share one namespace, so helper names must also coexist.
 The builder checks the nine baseline exports, additional declarations and
-Blood thread entry/exit before atomically replacing the destination. Symbol
-checks cannot verify signatures or behavior. Rerun parity tests after changes.
+Blood thread entry/exit before atomically replacing the destination.
+For the optional analyzers it also checks the generated C prototypes for
+`photo_caliper_sample_v1`, `lowpass`, `add_echo` and `synth_abi` as applicable.
+Synth Analyzer must report ABI 1 on a registered Blood thread. Additional
+exports receive symbol checks only. Rerun parity tests after changes.
+
+On Linux x86-64 with StreamApp `8c6914b`, Winstream `6ea7003`, Twitch DVR
+`fc7869f`, Photo Caliper `b56b81d` and Synth Analyzer `4dd21e1`, the five-way
+build occupied 157,720 bytes. The three-project build (133,144 bytes) plus
+the two standalone analyzers (96,280 and 92,184 bytes) occupied 321,608
+bytes. Sharing saved 163,888 bytes on disk when using all five.
 
 With StreamApp `3033c14`, Winstream `f360265` and Twitch DVR `677bb9a`
 on Linux x86-64, two fresh builds produced identical bytes. The shared file
