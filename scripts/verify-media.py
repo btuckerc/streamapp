@@ -6,6 +6,13 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
+try:
+    from tones import amplitude as tone_amplitude
+finally:
+    sys.path.pop(0)
 
 parser = argparse.ArgumentParser()
 parser.add_argument('media')
@@ -34,13 +41,7 @@ pcm = array.array('f')
 pcm.frombytes(run('ffmpeg', '-v', 'error', '-ss', str(a.audio_at), '-i', a.media, '-t', '1', '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'))
 
 def amplitude(frequency):
-    coefficient = 2 * math.cos(2 * math.pi * frequency / 48000)
-    previous = before_previous = 0
-    for sample in pcm:
-        current = sample + coefficient * previous - before_previous
-        before_previous, previous = previous, current
-    power = previous * previous + before_previous * before_previous - coefficient * previous * before_previous
-    return 2 * math.sqrt(max(0, power)) / len(pcm) if pcm else None
+    return tone_amplitude(pcm, frequency)
 
 result = {
     'media': a.media, 'probe': probe, 'chronology': chronology,

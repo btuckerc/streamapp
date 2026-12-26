@@ -7,6 +7,16 @@
 import array, json, math, shutil, statistics, subprocess, time
 from pathlib import Path
 
+if __package__:
+    from .tones import window_powers
+else:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from tones import window_powers
+    finally:
+        sys.path.pop(0)
+
 FFMPEG = shutil.which('ffmpeg') or '/opt/homebrew/bin/ffmpeg'
 FFPROBE = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
 GRID_W, GRID_H = 64, 36          # luminance grid the stimulus is detected on
@@ -95,12 +105,7 @@ def decode_gray(path: Path) -> list[bytes]:
 def tone_onsets(samples: array.array, rate: int = 48_000) -> list[float]:
     """Onset times (s from first sample) of 2 kHz bursts, from a Goertzel power envelope."""
     coeff = 2 * math.cos(2 * math.pi * 2000 / rate)
-    power = []
-    for start in range(0, len(samples) - TONE_WINDOW + 1, TONE_WINDOW):
-        s1 = s2 = 0.0
-        for v in samples[start:start + TONE_WINDOW]:
-            s1, s2 = v + coeff * s1 - s2, s1
-        power.append(s1 * s1 + s2 * s2 - coeff * s1 * s2)
+    power = window_powers(samples, coeff, TONE_WINDOW)
     if not power: return []
     peak = max(power)
     floor = statistics.median(power)
