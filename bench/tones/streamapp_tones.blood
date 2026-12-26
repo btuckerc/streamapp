@@ -159,3 +159,30 @@ pub fn streamapp_parse_packets(raw: [u8], keys: [u8], mut ids: [u8], mut pts: [f
     }
     i + 1
 }
+
+@export("streamapp_cadence_v1")
+pub fn streamapp_parse_cadence(raw: [u8], mut pts: [f64], mut key: [f64]) -> u64 {
+    if pts.len != key.len { return 0 }
+    let i = 0u64
+    let j = 0u64
+    let k = 0u64
+    while j < raw.len {
+        if i >= pts.len { return 0 }
+        j = streamapp_scan_stamp(raw, j, mut pts, i)
+        if j == 0 || j + 4 > raw.len || raw[j] != 44 { return 0 }
+        j += 1
+        if raw[j] == 75 {
+            key[k] = pts[i]
+            k += 1
+        } else if raw[j] != 95 { return 0 }
+        if raw[j + 1] != 95 { return 0 }
+        j += 2
+        if j < raw.len && raw[j] == 95 { j += 1 }
+        if j < raw.len && raw[j] == 13 { j += 1 }
+        if j >= raw.len || raw[j] != 10 { return 0 }
+        i += 1
+        j += 1
+    }
+    if i != pts.len { return 0 }
+    k + 1
+}

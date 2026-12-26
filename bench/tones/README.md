@@ -15,6 +15,7 @@ python3 -I bench/tones/test_energy.py
 python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
 python3 -IB bench/test_packet_times.py
+python3 -IB bench/test_cadence.py
 scratch=$(mktemp -d)
 lib="$scratch/tones.so"
 if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
@@ -29,6 +30,7 @@ python3 -I bench/tones/test_energy.py
 python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
 python3 -IB bench/test_packet_times.py
+python3 -IB bench/test_cadence.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
 
@@ -103,3 +105,14 @@ trials after warmup took median CPU times of 62.61 ms in Python and
 output from 20 seconds of synthetic 60 fps H.264 and silent AAC in FLV,
 repeated 48 times). Both libraries measured 83,992 bytes. These timings
 exclude FFprobe, file I/O and library loading. macOS remains unverified.
+
+### Capture cadence
+
+For `probe_capture`, `streamapp_cadence_v1` takes three pointer and u64
+length pairs for CSV bytes, f64 presentation times and f64 keyframe times.
+Both output lengths equal the number of rows. It returns the keyframe count
+plus one, or zero on failure. Only complete LF or CRLF rows with six-decimal
+timestamps and flags `K_`, `K__`, `__` or `___` are accepted. Python sorts both
+lists. Temporary native outputs cover at most 512 KiB of input per call.
+A missing export or any rejected chunk restarts Python parsing from the
+original CSV, preserving N/A handling and malformed-row errors.

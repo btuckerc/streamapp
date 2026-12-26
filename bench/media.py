@@ -11,13 +11,13 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .tones import window_powers
+    from .tones import cadence, window_powers
     from .tones.masked import GrayFrames, masked_means
 else:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from tones import window_powers
+        from tones import cadence, window_powers
         from tones.masked import GrayFrames, masked_means
     finally:
         sys.path.pop(0)
@@ -63,10 +63,8 @@ def probe_capture(path: Path) -> Capture:
     pts = []
     if video:
         rows = subprocess.check_output([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                                        'packet=pts_time,flags', '-of', 'csv=p=0', str(path)], text=True).split()
-        packets = [(float(pts), 'K' in flags) for pts, flags in (r.split(',', 1) for r in rows if not r.startswith('N/A'))]
-        pts = sorted(p for p, _ in packets)
-        keys = sorted(p for p, k in packets if k)
+                                        'packet=pts_time,flags', '-of', 'csv=p=0', str(path)])
+        pts, keys = cadence.parse(rows)
         num, den = (int(x) for x in video['r_frame_rate'].split('/'))
         period = den / num
         # Steady-state cadence skips the first second (the first frame interval is a start-up artifact).
