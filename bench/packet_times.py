@@ -71,13 +71,16 @@ def chronology(run, path, streams):
     try:
         raw = run(*args, 'packet=stream_index,pts_time,dts_time:packet_side_data=',
                   '-of', 'compact=p=0:nk=0', path)
-        packets = native_packets.decode(raw)
-        if packets is not None:
-            try:
+        try:
+            result = native_packets.summarize(raw, streams)
+            if result is not None:
+                return result
+            packets = native_packets.decode(raw)
+            if packets is not None:
                 return _summarize(streams, packets)
-            except native_packets.UnsupportedPackets:
-                # Even a late failure invalidates every previously decoded row.
-                pass
+        except native_packets.UnsupportedPackets:
+            # Even a late failure invalidates every previously decoded row.
+            pass
         return _summarize(streams, _compact(raw))
     except (ValueError, subprocess.CalledProcessError):
         # Restart from scratch if the installed FFprobe uses a different layout.

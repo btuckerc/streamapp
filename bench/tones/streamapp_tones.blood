@@ -186,3 +186,38 @@ pub fn streamapp_parse_cadence(raw: [u8], mut pts: [f64], mut key: [f64]) -> u64
     if i != pts.len { return 0 }
     k + 1
 }
+
+// State stores pairs of total rows, backward DTS counts and current chunk
+// lengths. Discard all state on failure, including partially written columns.
+@export("streamapp_split_pts_v1")
+pub fn streamapp_split_pts(ids: [u8], pts: [f64], dts: [f64], mut first: [f64], mut second: [f64], mut previous: [f64], mut state: [u64]) -> u64 {
+    if ids.len != pts.len || ids.len != dts.len || first.len < ids.len || second.len < ids.len || previous.len != 2 || state.len != 6 { return 0 }
+    state[4] = 0
+    state[5] = 0
+    for i in 0..ids.len {
+        let stream = ids[i].to_u64()
+        if stream > 1 { return 0 }
+        if state[stream] != 0 && dts[i] < previous[stream] { state[stream + 2] += 1 }
+        previous[stream] = dts[i]
+        state[stream] += 1
+        let offset = state[stream + 4]
+        if stream == 0 { first[offset] = pts[i] } else { second[offset] = pts[i] }
+        state[stream + 4] += 1
+    }
+    1
+}
+
+// Sorted timestamps. Seed from the first difference to preserve negative zero.
+@export("streamapp_pts_gaps_v1")
+pub fn streamapp_pts_gaps(pts: [f64], mut largest: [f64]) -> u64 {
+    if largest.len != 1 || pts.len < 2 { return 0 }
+    let gap = pts[1] - pts[0]
+    let duplicates = 0u64
+    for i in 1..pts.len {
+        let diff = pts[i] - pts[i - 1]
+        if diff > gap { gap = diff }
+        if diff == 0.0 { duplicates += 1 }
+    }
+    largest[0] = gap
+    duplicates + 1
+}
