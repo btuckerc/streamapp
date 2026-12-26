@@ -1,5 +1,7 @@
 """Offline capture analysis checks. Run with python3 -B bench/test_media_reuse.py."""
 import json
+import math
+import random
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,6 +24,33 @@ def receiver(path, count):
     r.copy, r.error = path, None
     r.video = [dict(pts_ms=i * 1000 / 30, arrival_ns=i * 33333333 + 40000000) for i in range(count)]
     return r
+
+
+def reference_offsets(rises, onsets):
+    offsets = []
+    for rise in rises:
+        nearest = min(onsets, key=lambda a: abs(a - rise), default=None)
+        if nearest is not None and abs(nearest - rise) < 0.4:
+            offsets.append((nearest - rise) * 1000)
+    return offsets
+
+
+class FlashOffsetTests(unittest.TestCase):
+    def test_boundaries_and_exceptional_times(self):
+        rises = [0., .25, -.25, .125, 0., math.nan, math.inf, -math.inf]
+        inside = math.nextafter(.4, 0.)
+        for onsets in ([], [-.25, .25], [.25, -.25], [.4], [-.4], [inside], [-inside],
+                       [.25, .25, .5], [math.nan, .1], [.1, math.nan, 0.], [-math.inf, .1, math.inf]):
+            with self.subTest(onsets=onsets):
+                self.assertEqual(media._flash_offsets(rises, onsets), reference_offsets(rises, onsets))
+
+    def test_against_scan(self):
+        rng = random.Random(1214)
+        for _ in range(100):
+            rises = [rng.randrange(-100, 100) / 16 for _ in range(rng.randrange(80))]
+            onsets = [rng.randrange(-100, 100) / 16 for _ in range(rng.randrange(80))]
+            for bursts in (sorted(onsets), onsets):
+                self.assertEqual(media._flash_offsets(rises, bursts), reference_offsets(rises, bursts))
 
 
 class MediaReuseTests(unittest.TestCase):

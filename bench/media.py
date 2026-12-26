@@ -5,6 +5,7 @@
 - Stimulus helpers used by bench/rtmp.py for glass→receiver latency.
 """
 import array, json, math, shutil, statistics, subprocess, time
+from bisect import bisect_left
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -168,8 +169,27 @@ def capture_offset(capture: Capture, header: dict,
     result = {'video_flips': len(rises), 'tone_bursts': len(onsets)}
     if len(onsets) > len(rises) * 1.5 + 2:  # other 2 kHz content (e.g. background playback) makes pairing meaningless
         return {**result, 'error': 'captured audio has 2 kHz bursts that the stimulus did not play'}
+    offsets = _flash_offsets(rises, onsets)
+    return {**result, 'paired': len(offsets), 'offset_ms': summary(offsets)}
+
+
+def _flash_offsets(rises: list[float], onsets: list[float]) -> list[float]:
+    """Match each flash independently, so multiple flashes can use the same burst."""
+    if not onsets:
+        return []
+    ordered = all(math.isfinite(t) and (i == 0 or onsets[i - 1] <= t)
+                  for i, t in enumerate(onsets))
     offsets = []
     for rise in rises:
-        nearest = min(onsets, key=lambda a: abs(a - rise), default=None)
-        if nearest is not None and abs(nearest - rise) < 0.4: offsets.append((nearest - rise) * 1000)
-    return {**result, 'paired': len(offsets), 'offset_ms': summary(offsets)}
+        if ordered:
+            i = bisect_left(onsets, rise)
+            # The first minimum wins, including a tie across the insertion point.
+            if i and (i == len(onsets) or rise - onsets[i - 1] <= onsets[i] - rise):
+                i -= 1
+            nearest = onsets[i]
+        else:
+            nearest = min(onsets, key=lambda a: abs(a - rise))
+        delta = nearest - rise
+        if abs(delta) < 0.4:
+            offsets.append(delta * 1000)
+    return offsets
