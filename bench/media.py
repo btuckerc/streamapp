@@ -7,6 +7,7 @@
 import array, json, math, shutil, statistics, subprocess, time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__:
     from .tones import window_powers
@@ -39,7 +40,18 @@ def summary(values: list[float]) -> dict | None:
             'min': round(ordered[0], 2), 'max': round(ordered[-1], 2)}
 
 
+class Capture(NamedTuple):
+    """Probe results for one analysis of a completed file."""
+    path: Path
+    info: dict
+    times: list[float]
+
+
 def facts(path: Path) -> dict:
+    return probe_capture(path).info
+
+
+def probe_capture(path: Path) -> Capture:
     info = json.loads(subprocess.check_output([FFPROBE, '-v', 'error', '-show_entries',
         'format=duration,size,bit_rate:stream=index,codec_type,codec_name,profile,width,height,pix_fmt,color_space,'
         'r_frame_rate,has_b_frames,sample_rate,channels,bit_rate,start_time', '-of', 'json', str(path)]))
@@ -47,6 +59,7 @@ def facts(path: Path) -> dict:
     audio = next((s for s in info['streams'] if s['codec_type'] == 'audio'), None)
     result = {'bytes': int(info['format'].get('size', 0)), 'duration_s': float(info['format'].get('duration', 0)),
               'bit_rate': int(info['format'].get('bit_rate', 0) or 0), 'video': video, 'audio': audio}
+    pts = []
     if video:
         rows = subprocess.check_output([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                                         'packet=pts_time,flags', '-of', 'csv=p=0', str(path)], text=True).split()
@@ -65,7 +78,7 @@ def facts(path: Path) -> dict:
             'max_gap_ms': round(max(deltas) * 1000, 1) if deltas else None,
             'keyframe_interval_s': round(statistics.median(b - a for a, b in zip(keys, keys[1:])), 3) if len(keys) > 1 else None,
         }
-    return result
+    return Capture(path, result, pts)
 
 
 def stimulus_log(path: Path) -> tuple[dict, list[dict]]:
@@ -133,16 +146,20 @@ def av_offset(path: Path, stimulus: Path) -> dict:
     Video transitions are quantised to the 33 ms capture interval; the stimulus's own audio output
     latency is a constant shared by every app, so compare apps rather than reading absolutes."""
     header, _ = stimulus_log(stimulus)
-    info = facts(path)
+    return capture_offset(probe_capture(path), header)
+
+
+def capture_offset(capture: Capture, header: dict,
+                   measured: tuple[list[float], float | None] | None = None) -> dict:
+    """Reuse receiver luminance measurements when latency was measured on this capture."""
+    path, info, times = capture
     video, audio = info['video'], info['audio']
     if not video or not audio: return {'error': 'missing video or audio stream'}
-    frames = decode_gray(path)
-    rows = subprocess.check_output([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time',
-                                    '-of', 'csv=p=0', str(path)], text=True).split()
-    times = sorted(float(r) for r in rows if r != 'N/A')[:len(frames)]
-    means, threshold = levels(frames, mask(header, video['width'], video['height']))
+    if measured is None:
+        measured = levels(decode_gray(path), mask(header, video['width'], video['height']))
+    means, threshold = measured
     if threshold is None: return {'error': 'stimulus square not visible in video'}
-    rises = [times[i] for i in range(1, len(times)) if means[i - 1] < threshold <= means[i]]
+    rises = [times[i] for i in range(1, min(len(times), len(means))) if means[i - 1] < threshold <= means[i]]
     pcm = subprocess.run([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-ac', '1', '-ar', '48000',
                           '-f', 's16le', '-'], capture_output=True, check=True).stdout
     samples = array.array('h'); samples.frombytes(pcm[:len(pcm) // 2 * 2])

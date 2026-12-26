@@ -37,10 +37,10 @@ def receiver(video, means, events, threshold=128):
     rx = object.__new__(rtmp.Receiver)
     rx.video, rx.copy, rx.error = video, None, None
     return rx, patch.multiple(rtmp.media,
-        facts=lambda _: {'video': {'width': 1920, 'height': 1080}},
+        probe_capture=lambda p: rtmp.media.Capture(p, {'video': {'width': 1920, 'height': 1080}}, []),
         decode_gray=lambda _: range(len(means)), stimulus_log=lambda _: ({}, events),
         mask=lambda *_: None, levels=lambda *_: (means, threshold),
-        summary=lambda samples: samples, av_offset=lambda *_: None)
+        summary=lambda samples: samples, capture_offset=lambda *_: None)
 
 
 def synthetic(rng, n):
