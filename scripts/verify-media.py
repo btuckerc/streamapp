@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 try:
+    from packet_times import chronology as packet_chronology
     from tones import amplitude as tone_amplitude
     from tones.energy import rms
 finally:
@@ -24,18 +25,7 @@ def run(*args):
     return subprocess.check_output(args, stderr=subprocess.PIPE)
 
 probe = json.loads(run('ffprobe', '-v', 'error', '-count_frames', '-show_streams', '-show_format', '-of', 'json', a.media))
-packets = json.loads(run('ffprobe', '-v', 'error', '-show_packets', '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time,flags', '-of', 'json', a.media))['packets']
-chronology = {}
-for stream in probe['streams']:
-    selected = [packet for packet in packets if packet['stream_index'] == stream['index']]
-    pts = sorted(float(packet['pts_time']) for packet in selected if 'pts_time' in packet)
-    dts = [float(packet['dts_time']) for packet in selected if 'dts_time' in packet]
-    chronology[stream['codec_type']] = {
-        'packets': len(selected), 'first_pts': pts[0] if pts else None, 'last_pts': pts[-1] if pts else None,
-        'backward_dts': sum(right < left for left, right in zip(dts, dts[1:])),
-        'duplicate_pts': len(pts) - len(set(pts)),
-        'max_pts_gap': max((right - left for left, right in zip(pts, pts[1:])), default=0),
-    }
+chronology = packet_chronology(run, a.media, probe['streams'])
 decode = subprocess.run(['ffmpeg', '-v', 'error', '-i', a.media, '-f', 'null', '-'], capture_output=True)
 pcm = array.array('f')
 pcm.frombytes(run('ffmpeg', '-v', 'error', '-ss', str(a.audio_at), '-i', a.media, '-t', '1', '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'))

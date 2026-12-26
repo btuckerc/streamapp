@@ -116,12 +116,12 @@ class ToneTests(unittest.TestCase):
                      patch('sys.argv', [str(script), 'synthetic', '--output', str(path)]), \
                      patch('subprocess.run', return_value=Mock(returncode=0, stderr=b'')), \
                      patch('subprocess.check_output', side_effect=[
-                         b'{"streams":[]}', b'{"packets":[]}', pcm.tobytes()]):
+                         b'{"streams":[]}', b'', pcm.tobytes()]):
                     runpy.run_path(str(script), run_name='__main__')
                     reports.append(path.read_bytes())
             with patch('sys.argv', [str(script), 'synthetic', '--output', str(path)]), \
                  patch('subprocess.run'), patch('subprocess.check_output', side_effect=[
-                     b'{"streams":[]}', b'{"packets":[]}', b'abc']), self.assertRaises(ValueError):
+                     b'{"streams":[]}', b'', b'abc']), self.assertRaises(ValueError):
                 runpy.run_path(str(script), run_name='__main__')
             self.assertEqual(*reports)
             self.assertEqual(json.loads(reports[0])['audio_tone_amplitude'],
