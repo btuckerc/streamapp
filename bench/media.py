@@ -7,6 +7,7 @@
 import array, json, math, shutil, statistics, subprocess, time
 from bisect import bisect_left
 from collections.abc import Sequence
+from operator import itemgetter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -107,7 +108,16 @@ def levels(frames: Sequence[bytes], cells: list[int]) -> tuple[list[float], floa
     """Mean masked luminance per frame and the light/dark threshold (None if the square is not visible)."""
     means = masked_means(frames, cells)
     if means is None:
-        means = [sum(f[i] for i in cells) / len(cells) for f in frames]
+        if type(cells) not in (list, tuple, range) or not cells:
+            # Keep lazy iteration and errors for empty or nonstandard masks.
+            means = [sum(f[i] for i in cells) / len(cells) for f in frames]
+        else:
+            count = len(cells)
+            select = itemgetter(*cells)
+            if count == 1:
+                means = [select(f) / count for f in frames]
+            else:
+                means = [sum(select(f)) / count for f in frames]
     if not means: return means, None
     low, high = min(means), max(means)
     return means, ((low + high) / 2 if high - low >= 60 else None)
