@@ -10,8 +10,10 @@ final class PrivacyRowPatch: @unchecked Sendable {
     let sequence: UInt64
     /// Both pixels across the strongest horizontal edge of each 16-pixel-wide, quarter-height cell: a
     /// sparse signature that ranks candidate shifts without a dense comparison. Per sample, its patch
-    /// row, column and value.
-    let rows: ContiguousArray<Int>, columns: ContiguousArray<Int>, values: ContiguousArray<Int>
+    /// row, byte offset at the source stride and value. Never mutate a carried patch to match a new frame.
+    let rows: ContiguousArray<Int>, offsets: ContiguousArray<Int>, values: ContiguousArray<Int>
+    let sourceStride: Int
+    let sum: Int, sumSquares: Int
     init?(frame: ScreenFrame, rect: CGRect) {
         let r = rect.integral.intersection(frame.geometry.bounds)
         guard !r.isNull, r.width >= 2, r.height >= 2,
@@ -28,7 +30,8 @@ final class PrivacyRowPatch: @unchecked Sendable {
             for y in 0..<height { memcpy(target.baseAddress! + y * width, p + (Int(r.minY) + y) * stride + Int(r.minX), width) }
         }
         bytes = data
-        var rows = ContiguousArray<Int>(), columns = ContiguousArray<Int>(), values = ContiguousArray<Int>()
+        var rows = ContiguousArray<Int>(), offsets = ContiguousArray<Int>(), values = ContiguousArray<Int>()
+        var sum = 0, sumSquares = 0
         let cellHeight = max(2, height / 4)
         data.withUnsafeBufferPointer { b in
             for cy in Swift.stride(from: 0, to: height, by: cellHeight) {
@@ -41,12 +44,18 @@ final class PrivacyRowPatch: @unchecked Sendable {
                         }
                     }
                     if best >= 0 {
-                        for i in [best, best + 1] { rows.append(i / width); columns.append(i % width); values.append(Int(b[i])) }
+                        let row = best / width, offset = row * stride + best % width
+                        for j in 0...1 {
+                            let value = Int(b[best + j])
+                            rows.append(row); offsets.append(offset + j); values.append(value)
+                            sum += value; sumSquares += value * value
+                        }
                     }
                 }
             }
         }
-        self.rows = rows; self.columns = columns; self.values = values
+        sourceStride = stride; self.sum = sum; self.sumSquares = sumSquares
+        self.rows = rows; self.offsets = offsets; self.values = values
     }
 }
 
@@ -121,24 +130,29 @@ final class PrivacyMotionTracker: @unchecked Sendable {
             return true
         }
     }
-    /// Sparse-signature correlation of `patch` at `(x, y + dy)`, over samples whose patch row lies inside
-    /// `top..<bottom`.
+    /// Caller bounds the patch horizontally and clips top..<bottom to the locked luma plane.
     @_optimize(speed)
-    private func score(_ patch: PrivacyRowPatch, _ p: UnsafePointer<UInt8>, _ stride: Int, x: Int, y: Int, dy: Int, top: Int, bottom: Int) -> Float {
-        let n = patch.values.count, base = p + (y + dy) * stride + x, first = top - y - dy, end = bottom - y - dy
+    static func score(_ patch: PrivacyRowPatch, _ p: UnsafePointer<UInt8>, _ stride: Int, x: Int, y: Int, dy: Int, top: Int, bottom: Int) -> Float {
+        let n = patch.values.count, start = y + dy
+        let first = top - start, end = bottom - start
         var used = 0, sa = 0, aa = 0, sb = 0, bb = 0, ab = 0
-        patch.rows.withUnsafeBufferPointer { r in
-            patch.columns.withUnsafeBufferPointer { c in
-                patch.values.withUnsafeBufferPointer { v in
-                    if first <= 0 && end >= patch.height {
-                        used = n
-                        for i in 0..<n {
-                            let b = Int(base[r[i] * stride + c[i]]), a = v[i]
-                            sa += a; aa += a * a; sb += b; bb += b * b; ab += a * b
-                        }
-                    } else {
-                        for i in 0..<n where r[i] >= first && r[i] < end {
-                            let b = Int(base[r[i] * stride + c[i]]), a = v[i]
+        patch.offsets.withUnsafeBufferPointer { offsets in
+            patch.values.withUnsafeBufferPointer { values in
+                if first <= 0 && end >= patch.height && stride == patch.sourceStride {
+                    let base = p + start * stride + x
+                    used = n; sa = patch.sum; aa = patch.sumSquares
+                    for i in 0..<n {
+                        let b = Int(base[offsets[i]])
+                        // Each term is at most 255², with fewer samples than pixels in a screen.
+                        sb &+= b; bb &+= b &* b; ab &+= values[i] &* b
+                    }
+                } else {
+                    // The origin can be above the plane. Form addresses only for visible rows,
+                    // recovering the column from the source offset before applying the target pitch.
+                    patch.rows.withUnsafeBufferPointer { rows in
+                        for i in 0..<n where rows[i] >= first && rows[i] < end {
+                            let column = offsets[i] - rows[i] * patch.sourceStride
+                            let b = Int(p[(start + rows[i]) * stride + x + column]), a = values[i]
                             used += 1; sa += a; aa += a * a; sb += b; bb += b * b; ab += a * b
                         }
                     }
@@ -157,7 +171,7 @@ final class PrivacyMotionTracker: @unchecked Sendable {
         guard lo <= hi else { return }
         var previous: Float = -1, rising = false
         for dy in lo...(hi + 1) {
-            let s = dy <= hi ? score(patch, p, stride, x: x, y: y, dy: dy, top: top, bottom: bottom) : -1
+            let s = dy <= hi ? Self.score(patch, p, stride, x: x, y: y, dy: dy, top: top, bottom: bottom) : -1
             // `previous` is a local maximum once the score stops rising.
             if rising, s < previous, previous >= Self.sparseMatch { candidates.append((dy - 1, previous)) }
             rising = s >= previous || dy == lo
@@ -245,7 +259,7 @@ final class PrivacyMotionTracker: @unchecked Sendable {
             return search(hint, max(lo, hint - Self.radii[0]), min(hi, hint + Self.radii[0])).map(found)
         }
         // Resampled pixels (a window at a fractional position) differ but still match where predicted.
-        if predicted >= lo, predicted <= hi, score(patch, p, stride, x: x, y: y, dy: predicted, top: top, bottom: bottom) >= Self.sparseMatch,
+        if predicted >= lo, predicted <= hi, Self.score(patch, p, stride, x: x, y: y, dy: predicted, top: top, bottom: bottom) >= Self.sparseMatch,
            accept(predicted) { return found(predicted) }
         var searched = (lo: 1, hi: 0)
         // Near rows only (`wide` false: a moving window), else wider, and the whole window on a first
