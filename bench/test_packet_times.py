@@ -42,14 +42,15 @@ class PacketTimes(unittest.TestCase):
                         row[key] = f'{rng.randrange(-10, 10) / 10:.6f}'
                 rows.append(row)
                 compact.append(f"stream_index={index}|pts_time={row.get('pts_time', 'N/A')}|dts_time={row.get('dts_time', 'N/A')}")
-            run = Mock(return_value='|\r\n\r\n'.join(compact).encode())
+            run = Mock(return_value=('|\r\n\r\n'.join(compact) + '\r\n').encode())
             self.assertEqual(json.dumps(chronology(run, 'clip', streams)), json.dumps(reference(streams, rows)))
             run.assert_called_once()
 
     def test_unexpected_format_restarts_with_json(self):
         rows = [{'stream_index': 0, 'dts_time': '0.2'}, {'stream_index': 0, 'pts_time': '0.1'}]
-        for raw in (b'stream_index=0|pts_time=0.1|dts_time=0.2\nside_data_type=unknown',
-                    b'stream_index=0|dts_time=0.1|pts_time=0.2', subprocess.CalledProcessError(1, 'ffprobe')):
+        for raw in (b'stream_index=0|pts_time=0.1|dts_time=0.2\nside_data_type=unknown\n',
+                    b'stream_index=0|dts_time=0.1|pts_time=0.2\n',
+                    b'stream_index=0|pts_time=0.1|dts_time=0.2', subprocess.CalledProcessError(1, 'ffprobe')):
             run = Mock(side_effect=[raw, json.dumps({'packets': rows}).encode()])
             self.assertEqual(chronology(run, 'file', self.streams), reference(self.streams, rows))
             self.assertEqual(run.call_args.args[-2:], ('json', 'file'))

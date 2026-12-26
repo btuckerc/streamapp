@@ -13,6 +13,8 @@ _PACKET = re.compile(
 
 
 def _compact(raw):
+    if raw and not raw.endswith(b'\n'):
+        raise ValueError('incomplete FFprobe output')
     for line in io.BytesIO(raw):
         line = line.rstrip(b'\r\n')
         if not line:
