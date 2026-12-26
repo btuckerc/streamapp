@@ -10,8 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 try:
     from packet_times import chronology as packet_chronology
-    from tones import amplitude as tone_amplitude
-    from tones.energy import rms
+    from tones.verify import verify_audio
 finally:
     sys.path.pop(0)
 
@@ -30,15 +29,14 @@ decode = subprocess.run(['ffmpeg', '-v', 'error', '-i', a.media, '-f', 'null', '
 pcm = array.array('f')
 pcm.frombytes(run('ffmpeg', '-v', 'error', '-ss', str(a.audio_at), '-i', a.media, '-t', '1', '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', '-'))
 
-def amplitude(frequency):
-    return tone_amplitude(pcm, frequency)
+amplitudes, audio_rms = verify_audio(pcm)
 
 result = {
     'media': a.media, 'probe': probe, 'chronology': chronology,
     'decode_exit': decode.returncode, 'decode_errors': decode.stderr.decode(),
     'audio_sample_at': a.audio_at, 'audio_samples': len(pcm),
-    'audio_tone_amplitude': {str(f): amplitude(f) for f in (440, 880, 1500)},
-    'audio_rms': rms(pcm),
+    'audio_tone_amplitude': amplitudes,
+    'audio_rms': audio_rms,
 }
 Path(a.output).write_text(json.dumps(result, indent=2))
 print(json.dumps({key: value for key, value in result.items() if key != 'probe'}, indent=2))

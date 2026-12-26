@@ -7,10 +7,14 @@ import sys
 _COMPENSATED = sys.implementation.name == 'cpython' and (3, 12) <= sys.version_info[:2] <= (3, 14)
 
 
+def _supports_pcm(pcm):
+    return (_COMPENSATED and type(pcm) is array.array and pcm.typecode == 'f'
+            and pcm.itemsize == 4 and bool(pcm))
+
+
 def _energy(pcm):
     from . import _library as lib
-    if (lib is None or not _COMPENSATED or type(pcm) is not array.array
-            or pcm.typecode != 'f' or pcm.itemsize != 4 or not pcm):
+    if lib is None or not _supports_pcm(pcm):
         return None
     fn = getattr(lib, 'streamapp_energy_v1', None)
     if fn is None:
