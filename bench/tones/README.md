@@ -1,4 +1,4 @@
-# Optional offline audio and brightness checks
+# Optional offline audio, brightness and packet checks
 
 Both `bench/media.py` and `scripts/verify-media.py` use Python by default.
 To opt in, set `STREAMAPP_TONES_LIB` before starting either tool to the
@@ -14,6 +14,7 @@ python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
 python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
+python3 -IB bench/test_packet_times.py
 scratch=$(mktemp -d)
 lib="$scratch/tones.so"
 if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
@@ -27,6 +28,7 @@ python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
 python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
+python3 -IB bench/test_packet_times.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
 
@@ -76,3 +78,28 @@ from 79,896 to 83,992 bytes. On 48,000 mono samples decoded from a synthetic
 three-tone AAC fixture, median CPU time per audio report fell from 0.469 ms
 with separate native calls to 0.143 ms combined (21 interleaved trials of
 30 calls, excluding decode and serialization).
+
+## Packet chronology
+
+`streamapp_packets_v1` takes five pointer and u64 element-count pairs for
+compact bytes, concatenated field keys, u8 stream IDs and f64 PTS and DTS
+columns. It returns the row count plus one on success or zero on failure.
+The decoder accepts one-digit stream IDs and signed timestamps with one
+to nine whole digits and exactly six decimals. Integer microseconds fit
+exactly in f64 before division. Each call covers at most 512 KiB ending
+on a newline, with room for at most 10,280 rows. This bounds temporary
+columns and Python conversions. The original FFprobe bytes and the PTS
+lists used for sorting still scale with recording length.
+
+Missing exports and unsupported rows (including N/A) use the original
+Python compact parser. A rejected chunk discards the whole summary and
+restarts at the first byte. Invalid compact output still triggers JSON.
+The native packet tests include a generated FLV when FFmpeg and FFprobe
+are on PATH.
+
+On Linux x86-64 with CPython 3.13.17 and Blood 0.0.23, nine alternating
+trials after warmup took median CPU times of 62.61 ms in Python and
+25.97 ms with Blood for identical summaries of 102,672 rows (FFprobe
+output from 20 seconds of synthetic 60 fps H.264 and silent AAC in FLV,
+repeated 48 times). Both libraries measured 83,992 bytes. These timings
+exclude FFprobe, file I/O and library loading. macOS remains unverified.
