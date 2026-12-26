@@ -11,6 +11,7 @@ The temporary directory can be removed after use.
 ```sh
 unset STREAMAPP_TONES_LIB
 python3 -I bench/tones/test_tones.py
+python3 -I bench/tones/test_energy.py
 scratch=$(mktemp -d)
 lib="$scratch/tones.so"
 if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
@@ -21,14 +22,21 @@ if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
 )
 export STREAMAPP_TONES_LIB="$lib"
 python3 -I bench/tones/test_tones.py
+python3 -I bench/tones/test_energy.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
 
-The versioned exports take an input pointer and u64 element count, an f64
+The Goertzel exports take an input pointer and u64 element count, an f64
 coefficient, then an output pointer and u64 capacity. They return the number
 of f64 powers written. Integer PCM uses complete nonoverlapping 96-sample
 windows. Float PCM uses the entire buffer for each frequency. Python still
 computes coefficients, amplitudes, thresholds, grouping and timestamps.
+
+For RMS, `streamapp_energy_v1` takes the same float PCM and output arguments
+without a coefficient. It writes one compensated sum of squares for nonempty
+input. Python performs the division and square root. Only CPython 3.12–3.14
+uses this export. Other runtimes, older libraries without this symbol and
+nonfinite results use Python's original sum without affecting tone checks.
 
 Only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
 take the native path. Keep samples unchanged during calls. Missing libraries,

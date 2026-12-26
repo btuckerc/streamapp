@@ -3,7 +3,6 @@
 import argparse
 import array
 import json
-import math
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bench'))
 try:
     from tones import amplitude as tone_amplitude
+    from tones.energy import rms
 finally:
     sys.path.pop(0)
 
@@ -48,7 +48,7 @@ result = {
     'decode_exit': decode.returncode, 'decode_errors': decode.stderr.decode(),
     'audio_sample_at': a.audio_at, 'audio_samples': len(pcm),
     'audio_tone_amplitude': {str(f): amplitude(f) for f in (440, 880, 1500)},
-    'audio_rms': math.sqrt(sum(x * x for x in pcm) / len(pcm)) if pcm else None,
+    'audio_rms': rms(pcm),
 }
 Path(a.output).write_text(json.dumps(result, indent=2))
 print(json.dumps({key: value for key, value in result.items() if key != 'probe'}, indent=2))
