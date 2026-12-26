@@ -5,15 +5,18 @@
 - Stimulus helpers used by bench/rtmp.py for glass→receiver latency.
 """
 import array, json, math, shutil, statistics, subprocess, time
+from collections.abc import Sequence
 from pathlib import Path
 
 if __package__:
     from .tones import window_powers
+    from .tones.masked import GrayFrames, masked_means
 else:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from tones import window_powers
+        from tones.masked import GrayFrames, masked_means
     finally:
         sys.path.pop(0)
 
@@ -86,20 +89,21 @@ def mask(header: dict, width: int, height: int) -> list[int]:
     return cells
 
 
-def levels(frames: list[bytes], cells: list[int]) -> tuple[list[float], float | None]:
+def levels(frames: Sequence[bytes], cells: list[int]) -> tuple[list[float], float | None]:
     """Mean masked luminance per frame and the light/dark threshold (None if the square is not visible)."""
-    means = [sum(f[i] for i in cells) / len(cells) for f in frames]
+    means = masked_means(frames, cells)
+    if means is None:
+        means = [sum(f[i] for i in cells) / len(cells) for f in frames]
     if not means: return means, None
     low, high = min(means), max(means)
     return means, ((low + high) / 2 if high - low >= 60 else None)
 
 
-def decode_gray(path: Path) -> list[bytes]:
+def decode_gray(path: Path) -> GrayFrames:
     raw = subprocess.run([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
                           '-vf', f'scale={GRID_W}:{GRID_H}:flags=area,format=gray', '-f', 'rawvideo', '-'],
                          capture_output=True, check=True).stdout
-    n = GRID_W * GRID_H
-    return [raw[i:i + n] for i in range(0, len(raw) - n + 1, n)]
+    return GrayFrames(raw, GRID_W * GRID_H)
 
 
 def tone_onsets(samples: array.array, rate: int = 48_000) -> list[float]:

@@ -1,4 +1,4 @@
-# Optional offline tone checks
+# Optional offline audio and brightness checks
 
 Both `bench/media.py` and `scripts/verify-media.py` use Python by default.
 To opt in, set `STREAMAPP_TONES_LIB` before starting either tool to the
@@ -12,6 +12,7 @@ The temporary directory can be removed after use.
 unset STREAMAPP_TONES_LIB
 python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
+python3 -I bench/tones/test_masked.py
 scratch=$(mktemp -d)
 lib="$scratch/tones.so"
 if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
@@ -23,6 +24,7 @@ if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
 export STREAMAPP_TONES_LIB="$lib"
 python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
+python3 -I bench/tones/test_masked.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
 
@@ -38,11 +40,16 @@ input. Python performs the division and square root. Only CPython 3.12–3.14
 uses this export. Other runtimes, older libraries without this symbol and
 nonfinite results use Python's original sum without affecting tone checks.
 
-Only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
+For audio, only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
 take the native path. Keep samples unchanged during calls. Missing libraries,
 missing exports, failed thread entry, incorrect result counts and nonfinite
 powers fall back to Python. Loading a shared library executes native code.
 The wrapper cannot protect against a broken ABI behind matching symbol names.
+
+For brightness, `streamapp_masked_v1` accepts three pointer and u64 length
+pairs for contiguous grayscale bytes, u64 cell indices and u64 output sums.
+Each complete 64 × 36 frame contributes one sum. Python computes the means
+and threshold. Ordinary frame lists and older libraries use the Python path.
 
 On Linux x86-64 with Python 3.13.17 the library was 79,896 bytes. Nine
 interleaved trials gave median CPU times of 62.54 ms in Python and 6.85 ms

@@ -3,14 +3,12 @@ import array
 import math
 import sys
 
-import tones
-
 # Other runtimes may use a different summation algorithm.
 _COMPENSATED = sys.implementation.name == 'cpython' and (3, 12) <= sys.version_info[:2] <= (3, 14)
 
 
 def _energy(pcm):
-    lib = tones._library
+    from . import _library as lib
     if (lib is None or not _COMPENSATED or type(pcm) is not array.array
             or pcm.typecode != 'f' or pcm.itemsize != 4 or not pcm):
         return None

@@ -1,5 +1,17 @@
 namespace streamapp_tones
 
+@export("streamapp_masked_v1")
+pub fn masked(data: [u8], idx: [u64], mut sums: [u64]) -> u64 {
+    if idx.len == 0 || data.len / 2304 != sums.len { return 0 }
+    for j in 0..idx.len { if idx[j] >= 2304 { return 0 } }
+    for i in 0..sums.len {
+        let total = 0u64
+        for j in 0..idx.len { total += data[i * 2304 + idx[j]].to_u64() }
+        sums[i] = total
+    }
+    sums.len
+}
+
 @export("streamapp_windows_v1")
 pub fn windows(samples: [i16], coefficient: f64, mut output: [f64]) -> u64 {
     let width = 96u64
