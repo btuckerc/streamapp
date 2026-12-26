@@ -102,3 +102,60 @@ pub fn verify(pcm: [f32], coeff: [f64], mut out: [f64]) -> u64 {
     out[3] = total + error
     4
 }
+
+fn scan_stamp(raw: [u8], start: u64, mut out: [f64], index: u64) -> u64 {
+    let j = start
+    if j >= raw.len { return 0 }
+    let negative = raw[j] == 45
+    if negative { j += 1 }
+    let whole = j
+    let n = 0u64
+    while j < raw.len && raw[j] >= 48 && raw[j] <= 57 {
+        if j - whole >= 9 { return 0 }
+        n = n * 10 + raw[j].to_u64() - 48
+        j += 1
+    }
+    if j == whole || j + 7 > raw.len || raw[j] != 46 { return 0 }
+    j += 1
+    for k in 0..6 {
+        if raw[j] < 48 || raw[j] > 57 { return 0 }
+        n = n * 10 + raw[j].to_u64() - 48
+        j += 1
+    }
+    // At most 15 digits of microseconds, exactly representable before division.
+    let stamp = n.to_f64() / 1000000.0
+    out[index] = if negative { -stamp } else { stamp }
+    j
+}
+
+@export("streamapp_packets_v1")
+pub fn parse_packets(raw: [u8], keys: [u8], mut ids: [u8], mut pts: [f64], mut dts: [f64]) -> u64 {
+    if keys.len != 33 || pts.len != ids.len || dts.len != ids.len { return 0 }
+    let j = 0u64
+    let i = 0u64
+    while j < raw.len {
+        if raw[j] == 13 && j + 1 < raw.len && raw[j + 1] == 10 { j += 1 }
+        if raw[j] == 10 {
+            j += 1
+            continue
+        }
+        if i >= ids.len || j + 24 > raw.len { return 0 }
+        for k in 0..13 { if raw[j + k] != keys[k] { return 0 } }
+        j += 13
+        if raw[j] < 48 || raw[j] > 57 { return 0 }
+        ids[i] = raw[j] - 48
+        j += 1
+        for k in 0..10 { if raw[j + k] != keys[13 + k] { return 0 } }
+        j = scan_stamp(raw, j + 10, mut pts, i)
+        if j == 0 || j + 10 > raw.len { return 0 }
+        for k in 0..10 { if raw[j + k] != keys[23 + k] { return 0 } }
+        j = scan_stamp(raw, j + 10, mut dts, i)
+        if j == 0 || j >= raw.len { return 0 }
+        if raw[j] == 124 { j += 1 }
+        if j < raw.len && raw[j] == 13 { j += 1 }
+        if j >= raw.len || raw[j] != 10 { return 0 }
+        j += 1
+        i += 1
+    }
+    i + 1
+}
