@@ -138,3 +138,49 @@ Readings:
 - **CPU depends on screen activity.** On a static screen StreamApp's CPU is ≈0.6× OBS's. When the screen changes every frame it is at parity for record or stream alone, and ≈0.8× for record + stream.
 - **Where OBS is ahead.** OBS goes live faster and delivers frames ≈80 ms sooner.
 - **Optimisation targets.** StreamApp's start latency, glass-to-wire latency and time to first received frame are candidate targets. None has been changed.
+
+## Optional shared Blood library on Linux
+
+For a Linux host running all three offline tools, use Python 3.9+ and
+Blood 0.0.23 on PATH. Supply trusted, pinned source trees and an output
+in an existing directory outside all three trees. The builder loads native
+code to check symbols, so use the same trust standard as for running each
+tool. From the StreamApp root, adjust the two external paths below.
+
+```sh
+winstream=/path/to/winstream
+twitch=/path/to/twitch-dvr
+scratch=$(mktemp -d)
+python3 -IB scripts/test_build_media.py
+python3 -IB scripts/build-media.py --streamapp "$PWD" --winstream "$winstream" \
+  --twitch-dvr "$twitch" --output "$scratch/media.so"
+export STREAMAPP_TONES_LIB="$scratch/media.so"
+export WINSTREAM_AVSYNC_BLOOD="$scratch/media.so"
+export TWDVR_TIMING_LIB="$scratch/media.so"
+for test in bench/tones/test_*.py bench/test_rtmp.py bench/test_media_reuse.py; do
+  python3 -IB "$test" || exit 1
+done
+(cd "$winstream" && for test in bench/avsync/test_*.py bench/test_summarize.py; do
+  python3 -B "$test" || exit 1
+done)
+(cd "$twitch" && PYTHONPATH=src:tests python3 -B -m pytest -p no:cacheprovider -q \
+  tests/test_timing.py tests/test_ts.py)
+```
+
+Use each project's Python environment for its tests. Each variable is
+independent. Unset it to restore that tool's normal behavior or point it
+back to a standalone build. No application build or installation changes.
+
+The builder combines the three single-file modules in a fixed order using
+a temporary package and fresh database, local toolchain, generic CPU and
+release optimization for size. Keep each package's literal FFI list in
+sync with its source annotations. Additional exports are included automatically.
+All functions share one namespace, so helper names must also coexist.
+The builder checks the nine baseline exports, additional declarations and
+Blood thread entry/exit before atomically replacing the destination. Symbol
+checks cannot verify signatures or behavior. Rerun parity tests after changes.
+
+With StreamApp `3033c14`, Winstream `f360265` and Twitch DVR `677bb9a`
+on Linux x86-64, two fresh builds produced identical bytes. The shared file
+was 116,760 bytes versus 268,360 bytes across the three standalone files,
+saving 56.5% on disk. RAM use was not measured.
