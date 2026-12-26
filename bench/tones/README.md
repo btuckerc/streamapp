@@ -93,18 +93,30 @@ on a newline, with room for at most 10,280 rows. This bounds temporary
 columns and Python conversions. The original FFprobe bytes and the PTS
 lists used for sorting still scale with recording length.
 
-Missing exports and unsupported rows (including N/A) use the original
-Python compact parser. A rejected chunk discards the whole summary and
-restarts at the first byte. Invalid compact output still triggers JSON.
-The native packet tests include a generated FLV when FFmpeg and FFprobe
-are on PATH.
+For streams 0 and 1, two optional exports use the same pointer/count ABI.
+`streamapp_split_pts_v1` takes the three decoded columns, two f64 output
+columns each large enough for the entire chunk, two previous f64 DTS
+values and six u64 counters. Initialize the last two arrays to zero once
+per file. The counter pairs hold cumulative packet counts, cumulative
+backward DTS counts and output lengths for this chunk. Success returns 1.
+Python sorts each PTS list stably to retain signed zero order. For two or
+more timestamps, `streamapp_pts_gaps_v1` takes the sorted f64 column and
+one f64 output for the largest gap, returning the duplicate count plus one.
+Packing the sorted list temporarily costs eight bytes per timestamp for
+one stream at a time. Both exports return zero on failure.
 
-On Linux x86-64 with CPython 3.13.17 and Blood 0.0.23, nine alternating
-trials after warmup took median CPU times of 62.61 ms in Python and
-25.97 ms with Blood for identical summaries of 102,672 rows (FFprobe
-output from 20 seconds of synthetic 60 fps H.264 and silent AAC in FLV,
-repeated 48 times). Both libraries measured 83,992 bytes. These timings
-exclude FFprobe, file I/O and library loading. macOS remains unverified.
+Other stream layouts and older libraries retain the row decoder. Missing
+decoders and rejected chunks (including N/A or unexpected stream IDs)
+restart in the Python compact parser at byte zero. Invalid compact output
+still triggers JSON. Tests include a generated FLV with FFmpeg and FFprobe.
+
+On Linux x86-64 with Blood 0.0.23, 11 alternating trials after warmup
+compared the native row decoder plus Python summary with the new exports.
+For synthetic 60 fps H.264 and silent AAC in FLV, median CPU time fell
+from 0.49 to 0.16 ms for 20 seconds and 63.41 to 20.64 ms for 48 loops
+(102,672 rows). Including FFprobe, median wall times were 61.38 vs 60.45 ms
+and 464.50 vs 407.21 ms respectively. All summaries matched Python.
+The library grew from 88,088 to 92,184 bytes. macOS remains unverified.
 
 ### Capture cadence
 

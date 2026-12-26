@@ -69,6 +69,8 @@ class PacketTimes(unittest.TestCase):
 class PacketDecoder(unittest.TestCase):
     row = b'stream_index=0|pts_time=-0.000000|dts_time=999999999.999999|\r\n'
     native = hasattr(tones._library, 'streamapp_packets_v1')
+    summary = hasattr(tones._library, 'streamapp_split_pts_v1')
+    pair = [{'index': 1, 'codec_type': 'audio'}, {'index': 0, 'codec_type': 'video'}]
 
     def test_old_or_missing_library(self):
         for library in (None, object()):
@@ -92,9 +94,65 @@ class PacketDecoder(unittest.TestCase):
 
             with patch.object(packet_times, '_compact', side_effect=AssertionError):
                 actual = chronology(probe, path, streams)
+            if self.summary:
+                with patch.object(packets, 'decode', side_effect=AssertionError), \
+                        patch.object(packet_times, '_compact', side_effect=AssertionError), \
+                        patch.object(packets, '_CHUNK', 512):
+                    self.assertEqual(chronology(probe, path, streams), actual)
             rows = json.loads(probe('ffprobe', '-v', 'error', '-show_packets', '-show_entries',
                                     'packet=stream_index,pts_time,dts_time', '-of', 'json', path))['packets']
             self.assertEqual(actual, reference(streams, rows))
+
+    @unittest.skipUnless(summary, 'requires packet summary exports')
+    def test_stable_zero_duplicates_empty_tracks_and_chunk_boundaries(self):
+        zero = b'stream_index=0|pts_time=0.000000|dts_time=0.000000\n'
+        negative = zero.replace(b'pts_time=0', b'pts_time=-0')
+        audio = zero.replace(b'index=0', b'index=1')
+        earlier = audio.replace(b'dts_time=0', b'dts_time=-1')
+        for raw in (b'\n', zero, zero + negative, negative + zero, zero * 100,
+                    zero + audio + negative + earlier + zero + earlier,
+                    audio + zero + earlier + zero.replace(b'pts_time=0', b'pts_time=-1')):
+            expected = packet_times._summarize(self.pair, packet_times._compact(raw))
+            with patch.object(packets, '_CHUNK', len(negative)):
+                self.assertEqual(json.dumps(packets.summarize(raw, self.pair)), json.dumps(expected))
+
+    @unittest.skipUnless(summary, 'requires packet summary exports')
+    def test_mixed_streams_match_python_exactly(self):
+        rng = random.Random(26)
+        raw = b''.join(
+            b'stream_index=%d|pts_time=%d.%06d|dts_time=%d.000000|\r\n\n' %
+            (rng.randrange(2), rng.randrange(-3, 4), rng.randrange(10), rng.randrange(-10, 10))
+            for _ in range(20000))
+        for streams in (self.pair, [self.pair[0], dict(index=0, codec_type='audio')]):
+            expected = packet_times._summarize(streams, packet_times._compact(raw))
+            self.assertEqual(json.dumps(packets.summarize(raw, streams)), json.dumps(expected))
+
+    @unittest.skipUnless(summary, 'requires packet summary exports')
+    def test_late_summary_rejection_restarts_at_first_byte(self):
+        for last in (self.row.replace(b'index=0', b'index=2'), self.row.replace(b'-0.000000', b'N/A')):
+            raw = self.row * 2 + last
+            expected = packet_times._summarize(self.pair, packet_times._compact(raw))
+            with patch.object(packets, '_CHUNK', len(self.row)):
+                with self.assertRaises(packets.UnsupportedPackets):
+                    packets.summarize(raw, self.pair)
+                run = Mock(return_value=raw)
+                self.assertEqual(json.dumps(chronology(run, 'clip', self.pair)), json.dumps(expected))
+                run.assert_called_once()
+
+    @unittest.skipUnless(summary, 'requires packet summary exports')
+    def test_invalid_split_capacity_and_return_counts(self):
+        import ctypes as c
+        lib = tones._library
+        packets.summarize(self.row, self.pair)  # Configure FFI signatures.
+        ids = (c.c_ubyte * 1)()
+        pts, dts, first, second = [(c.c_double * 1)() for _ in range(4)]
+        previous, state = (c.c_double * 2)(), (c.c_uint64 * 6)()
+        for a, b in ((0, 1), (1, 0)):
+            self.assertEqual(packets._call(lib, lib.streamapp_split_pts_v1, ids, 1, pts, 1,
+                                           dts, 1, first, a, second, b, previous, 2, state, 6), 0)
+        for name, count in (('streamapp_split_pts_v1', 1), ('streamapp_pts_gaps_v1', 3)):
+            with patch.object(lib, name, return_value=count), self.assertRaises(packets.UnsupportedPackets):
+                packets.summarize(self.row * 2, self.pair)
 
     def test_failed_entry_and_invalid_count(self):
         for status in (1, 0):
