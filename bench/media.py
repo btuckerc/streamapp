@@ -69,13 +69,13 @@ def probe_capture(path: Path) -> Capture:
         num, den = (int(x) for x in video['r_frame_rate'].split('/'))
         period = den / num
         # Steady-state cadence skips the first second (the first frame interval is a start-up artifact).
-        deltas = [b - a for a, b in zip(pts, pts[1:]) if pts and a >= pts[0] + 1]
+        gaps, largest = cadence.frame_gaps(pts, period)
         span = pts[-1] - pts[0] + period if pts else 0
         result['cadence'] = {
             'frames': len(pts), 'nominal_fps': num / den, 'effective_fps': round(len(pts) / span, 3) if span else 0,
             'first_interval_ms': round((pts[1] - pts[0]) * 1000, 1) if len(pts) > 1 else None,
-            'gaps_over_1_5_frames': sum(1 for d in deltas if d > 1.5 * period),
-            'max_gap_ms': round(max(deltas) * 1000, 1) if deltas else None,
+            'gaps_over_1_5_frames': gaps,
+            'max_gap_ms': round(largest * 1000, 1) if largest is not None else None,
             'keyframe_interval_s': round(statistics.median(b - a for a, b in zip(keys, keys[1:])), 3) if len(keys) > 1 else None,
         }
     return Capture(path, result, pts)

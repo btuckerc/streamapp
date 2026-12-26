@@ -221,3 +221,25 @@ pub fn streamapp_pts_gaps(pts: [f64], mut largest: [f64]) -> u64 {
     largest[0] = gap
     duplicates + 1
 }
+
+// Skip the startup interval by its left endpoint, just like probe_capture.
+// Return the number of eligible intervals plus one. Zero requests a retry.
+@export("streamapp_frame_gaps_v1")
+pub fn streamapp_frame_gaps(pts: [f64], threshold: f64, mut over: [u64], mut largest: [f64]) -> u64 {
+    if pts.len < 2 || over.len != 1 || largest.len != 1 { return 0 }
+    let cutoff = pts[0] + 1.0
+    let count = 0u64
+    let gaps = 0u64
+    let peak = 0.0f64
+    for i in 1..pts.len {
+        if pts[i-1] >= cutoff {
+            let delta = pts[i]-pts[i-1]
+            if count == 0 || delta > peak { peak = delta }
+            if delta > threshold { gaps += 1 }
+            count += 1
+        }
+    }
+    over[0] = gaps
+    largest[0] = peak
+    count + 1
+}

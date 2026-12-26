@@ -128,3 +128,10 @@ timestamps and flags `K_`, `K__`, `__` or `___` are accepted. Python sorts both
 lists. Temporary native outputs cover at most 512 KiB of input per call.
 A missing export or any rejected chunk restarts Python parsing from the
 original CSV, preserving N/A handling and malformed-row errors.
+
+For at least 256 timestamps the optional `streamapp_frame_gaps_v1` export
+takes sorted f64 timestamps, the long-interval threshold in seconds, and
+one u64 count and one f64 maximum as output slices. It returns the number
+of eligible intervals plus one, or zero to retry in Python. Both paths
+exclude intervals starting before the first second and avoid retaining
+a list of deltas. The native input copy costs eight bytes per timestamp.

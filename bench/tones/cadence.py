@@ -55,3 +55,50 @@ def _decode(raw):
     pts.sort()
     keys.sort()
     return pts, keys
+
+
+def frame_gaps(pts, period):
+    """Count long intervals and find the largest after the first second."""
+    if len(pts) < 2:
+        return 0, None
+    threshold = 1.5 * period
+    if len(pts) >= 256:
+        from . import _library
+        fn = getattr(_library, 'streamapp_frame_gaps_v1', None)
+        if fn is not None:
+            result = _frame_gaps(_library, fn, pts, threshold)
+            if result is not None:
+                return result
+
+    cutoff = pts[0] + 1
+    points = iter(pts)
+    previous = next(points)
+    gaps, largest = 0, None
+    for current in points:
+        if previous >= cutoff:
+            delta = current - previous
+            if largest is None or delta > largest:
+                largest = delta
+            if delta > threshold:
+                gaps += 1
+        previous = current
+    return gaps, largest
+
+
+def _frame_gaps(lib, fn, pts, threshold):
+    import array
+    import ctypes as c
+    span = [c.c_void_p, c.c_uint64]
+    fn.argtypes = span + [c.c_double] + span * 2
+    fn.restype = c.c_uint64
+    times = array.array('d', pts)
+    over, peak = c.c_uint64(), c.c_double()
+    if lib.blood_thread_enter() != 0:
+        return None
+    try:
+        count = fn(*times.buffer_info(), threshold, c.byref(over), 1, c.byref(peak), 1) - 1
+    finally:
+        lib.blood_thread_leave()
+    if not over.value <= count < len(times):
+        return None
+    return over.value, peak.value if count else None

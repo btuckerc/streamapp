@@ -17,6 +17,42 @@ EXPECTED = ([-1.000001, -0.0, 2.0, 2.0], [-1.000001, 2.0])
 
 
 class CadenceTests(unittest.TestCase):
+    def test_frame_gaps(self):
+        # Only intervals starting at least one second after the first PTS
+        # qualify, and an interval exactly 1.5 periods long is not a gap.
+        for values, expected in (
+            ([], (0, None)),
+            ([0.0], (0, None)),
+            ([-1.0, -0.01, 2.0], (0, None)),
+            ([-1.0, 0.0, 0.0], (0, 0.0)),
+            ([-1.0, 0.0, 0.75, 1.75], (1, 1.0)),
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(cadence.frame_gaps(values, 0.5), expected)
+                if values:
+                    self.assertEqual(cadence.frame_gaps([values[0]] * 256 + values, 0.5), expected)
+
+    def test_frame_gaps_fallback(self):
+        pts = [0.0] * 256 + [1.0, 1.75, 3.0]
+        for library in (None, object()):
+            with patch.object(tones, '_library', library):
+                self.assertEqual(cadence.frame_gaps(pts, 0.5), (1, 1.25))
+        for enter, count in ((1, 0), (0, 0), (0, len(pts) + 1)):
+            lib = Mock()
+            lib.blood_thread_enter.return_value = enter
+            lib.streamapp_frame_gaps_v1.return_value = count
+            with patch.object(tones, '_library', lib):
+                self.assertEqual(cadence.frame_gaps(pts, 0.5), (1, 1.25))
+            self.assertEqual(lib.blood_thread_leave.call_count, int(enter == 0))
+
+    @unittest.skipUnless(hasattr(tones._library, 'streamapp_frame_gaps_v1'), 'requires Blood gap export')
+    def test_native_frame_gaps(self):
+        raw = [i / 60 for i in range(900) if i % 13]
+        lib = tones._library
+        deltas = [b - a for a, b in zip(raw, raw[1:]) if a >= raw[0] + 1]
+        expected = sum(d > 0.025 for d in deltas), max(deltas)
+        self.assertEqual(cadence._frame_gaps(lib, lib.streamapp_frame_gaps_v1, raw, 0.025), expected)
+
     def test_absent_and_older_library(self):
         for library in (None, object()):
             with patch.object(tones, '_library', library):
