@@ -103,7 +103,7 @@ pub fn verify(pcm: [f32], coeff: [f64], mut out: [f64]) -> u64 {
     4
 }
 
-fn scan_stamp(raw: [u8], start: u64, mut out: [f64], index: u64) -> u64 {
+fn streamapp_scan_stamp(raw: [u8], start: u64, mut out: [f64], index: u64) -> u64 {
     let j = start
     if j >= raw.len { return 0 }
     let negative = raw[j] == 45
@@ -129,7 +129,7 @@ fn scan_stamp(raw: [u8], start: u64, mut out: [f64], index: u64) -> u64 {
 }
 
 @export("streamapp_packets_v1")
-pub fn parse_packets(raw: [u8], keys: [u8], mut ids: [u8], mut pts: [f64], mut dts: [f64]) -> u64 {
+pub fn streamapp_parse_packets(raw: [u8], keys: [u8], mut ids: [u8], mut pts: [f64], mut dts: [f64]) -> u64 {
     if keys.len != 33 || pts.len != ids.len || dts.len != ids.len { return 0 }
     let j = 0u64
     let i = 0u64
@@ -146,10 +146,10 @@ pub fn parse_packets(raw: [u8], keys: [u8], mut ids: [u8], mut pts: [f64], mut d
         ids[i] = raw[j] - 48
         j += 1
         for k in 0..10 { if raw[j + k] != keys[13 + k] { return 0 } }
-        j = scan_stamp(raw, j + 10, mut pts, i)
+        j = streamapp_scan_stamp(raw, j + 10, mut pts, i)
         if j == 0 || j + 10 > raw.len { return 0 }
         for k in 0..10 { if raw[j + k] != keys[23 + k] { return 0 } }
-        j = scan_stamp(raw, j + 10, mut dts, i)
+        j = streamapp_scan_stamp(raw, j + 10, mut dts, i)
         if j == 0 || j >= raw.len { return 0 }
         if raw[j] == 124 { j += 1 }
         if j < raw.len && raw[j] == 13 { j += 1 }
