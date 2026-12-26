@@ -1,5 +1,5 @@
 Package {
     name: "streamapp_tones",
     version: "0.1.0",
-    ffi: Ffi { symbols: ["streamapp_windows_v1", "streamapp_power_v1"] }
+    ffi: Ffi { symbols: ["streamapp_masked_v1", "streamapp_windows_v1", "streamapp_power_v1"] }
 }
