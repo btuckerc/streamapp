@@ -1,0 +1,47 @@
+# Optional offline tone checks
+
+Both `bench/media.py` and `scripts/verify-media.py` use Python by default.
+To opt in, set `STREAMAPP_TONES_LIB` before starting either tool to the
+absolute path of your own trusted build. Unset it to disable acceleration.
+The normal app build and Swift package have no dependency on this directory.
+
+From the checkout root with Blood 0.0.23 on PATH, run these synthetic checks.
+The temporary directory can be removed after use.
+
+```sh
+unset STREAMAPP_TONES_LIB
+python3 -I bench/tones/test_tones.py
+scratch=$(mktemp -d)
+lib="$scratch/tones.so"
+if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
+(
+  cd bench/tones &&
+  BLOOD_TOOLCHAIN=local blood --db "$scratch/db" build streamapp_tones \
+    --release --opt z --emit cdylib -o "$lib"
+)
+export STREAMAPP_TONES_LIB="$lib"
+python3 -I bench/tones/test_tones.py
+python3 -I bench/tones/test_tones.py --benchmark
+```
+
+The versioned exports take an input pointer and u64 element count, an f64
+coefficient, then an output pointer and u64 capacity. They return the number
+of f64 powers written. Integer PCM uses complete nonoverlapping 96-sample
+windows. Float PCM uses the entire buffer for each frequency. Python still
+computes coefficients, amplitudes, thresholds, grouping and timestamps.
+
+Only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
+take the native path. Keep samples unchanged during calls. Missing libraries,
+missing exports, failed thread entry, incorrect result counts and nonfinite
+powers fall back to Python. Loading a shared library executes native code.
+The wrapper cannot protect against a broken ABI behind matching symbol names.
+
+On Linux x86-64 with Python 3.13.17 the library was 79,896 bytes. Nine
+interleaved trials gave median CPU times of 62.54 ms in Python and 6.85 ms
+with Blood for 30 seconds of signed PCM, and 4.81 ms and 0.40 ms for
+three frequencies over one second of float PCM. All 30 onsets and three
+amplitudes matched exactly. Timings include per-call Python work, buffer
+handling, thread entry and exit, and FFI. They exclude module and library
+loading, fixture generation, decode, I/O and report serialization. Run the
+parity checks before use on other targets, especially macOS, where this
+build and floating-point behavior have not been verified.

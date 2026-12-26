@@ -1,0 +1,157 @@
+"""Synthetic parity checks and optional CPU benchmark, runnable from any directory."""
+import array
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import runpy
+import statistics
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+BENCH = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BENCH))
+import media
+import tones
+
+LIB = tones._library
+
+
+def amplitudes(pcm):
+    return [tones.amplitude(pcm, f) for f in (440, 880, 1500)]
+
+
+def fixture():
+    rng = random.Random(23)
+    samples = array.array('h', rng.choices(range(-3, 4), k=30 * 48000))
+    for start in range(23141, len(samples), 48000):
+        for i in range(480):
+            samples[start + i] += round(16000 * (1 - math.cos(math.tau * i / 479))
+                                        * math.sin(math.tau * i / 24))
+    pcm = array.array('f', (s / 32768 for s in samples[:48000]))
+    return samples, pcm
+
+
+class ToneTests(unittest.TestCase):
+    def test_library(self):
+        if os.environ.get('STREAMAPP_TONES_LIB'):
+            self.assertIsNotNone(LIB)
+        for path in (None, 'relative.so', '/missing/tones.so', __file__):
+            self.assertIsNone(tones._load(path))
+        with patch('ctypes.CDLL', return_value=object()):
+            self.assertIsNone(tones._load('/unsupported.so'))
+
+    def test_fallback(self):
+        lib = Mock()
+        lib.blood_thread_enter.return_value = 0
+        lib.streamapp_windows_v1.return_value = 0
+        with patch.object(tones, '_library', lib):
+            self.assertEqual(tones.window_powers(array.array('i', [1] * 96), 0, 96), [0])
+            self.assertEqual(tones.amplitude([1], 440), 2)
+            self.assertEqual(tones.window_powers([1, 2, 3], 0, 2), [5])
+            lib.blood_thread_enter.assert_not_called()
+            x = array.array('h', [0] * 95 + [10])
+            self.assertEqual(tones.window_powers(x, 0, 96), [100])
+            lib.blood_thread_leave.assert_called_once()
+            lib.blood_thread_enter.return_value = 1
+            self.assertEqual(tones.amplitude(array.array('f', [1]), 440), 2)
+            lib.streamapp_power_v1.assert_not_called()
+        for v in (math.nan, math.inf, -math.inf):
+            self.assertEqual(tones.amplitude(array.array('f', [v]), 440), 0)
+
+    def test_boundaries(self):
+        rng = random.Random(42)
+        for n in (0, 1, 95, 96, 97, 191, 192, 193, 5837, 48000, 96007):
+            for x in (array.array('h', [0]) * n,
+                      array.array('h', (rng.randint(-32768, 32767) for _ in range(n)))):
+                pcm = array.array('f', (s / 32768 for s in x))
+                coeff = 2 * math.cos(math.tau / 24)
+                with patch.object(tones, '_library', None):
+                    powers = tones.window_powers(x, coeff, 96)
+                    onsets = media.tone_onsets(x)
+                    amps = amplitudes(pcm)
+                self.assertEqual(len(powers), n // 96)
+                self.assertEqual(tones.window_powers(x, coeff, 96), powers)
+                self.assertEqual(media.tone_onsets(x), onsets)
+                self.assertEqual(amplitudes(pcm), amps)
+                if LIB and n:
+                    self.assertEqual(tones._calculate(x, coeff, True), powers)
+                    self.assertIsNotNone(tones._calculate(pcm, coeff, False))
+        self.assertEqual(amplitudes(array.array('f')), [None] * 3)
+
+    def test_frequencies(self):
+        for index, frequency in enumerate((440, 880, 1500)):
+            pcm = array.array('f', (0.5 * math.sin(math.tau * frequency * i / 48000)
+                                    for i in range(48000)))
+            with patch.object(tones, '_library', None):
+                expected = amplitudes(pcm)
+            self.assertEqual(amplitudes(pcm), expected)
+            for i, value in enumerate(expected):
+                self.assertAlmostEqual(value, 0.5 if i == index else 0)
+
+    def test_threshold_and_groups(self):
+        # At 8 kHz, a final pair (10, 10) has power 200, exactly 2% of peak.
+        x = array.array('h', [0]) * (96 * 10 + 95)
+        x[95] = 100
+        x[190] = x[191] = 10
+        x[383] = 14
+        x[479] = 15
+        x[-1] = 32767
+        self.assertEqual(media.tone_onsets(x, 8000),
+                         [5300 / 10200 * 96 / 8000 - .005, 4.5 * 96 / 8000 - .005])
+
+    def test_report(self):
+        pcm = array.array('f', [0.25, -0.5, 0.75])
+        script = BENCH.parent / 'scripts/verify-media.py'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'report.json'
+            reports = []
+            for lib in (None, LIB):
+                with patch.object(tones, '_library', lib), patch('sys.stdout', io.StringIO()), \
+                     patch('sys.argv', [str(script), 'synthetic', '--output', str(path)]), \
+                     patch('subprocess.run', return_value=Mock(returncode=0, stderr=b'')), \
+                     patch('subprocess.check_output', side_effect=[
+                         b'{"streams":[]}', b'{"packets":[]}', pcm.tobytes()]):
+                    runpy.run_path(str(script), run_name='__main__')
+                    reports.append(path.read_bytes())
+            with patch('sys.argv', [str(script), 'synthetic', '--output', str(path)]), \
+                 patch('subprocess.run'), patch('subprocess.check_output', side_effect=[
+                     b'{"streams":[]}', b'{"packets":[]}', b'abc']), self.assertRaises(ValueError):
+                runpy.run_path(str(script), run_name='__main__')
+            self.assertEqual(*reports)
+            self.assertEqual(json.loads(reports[0])['audio_tone_amplitude'],
+                             dict(zip(('440', '880', '1500'), amplitudes(pcm))))
+
+
+def benchmark():
+    if not LIB:
+        raise SystemExit('Set STREAMAPP_TONES_LIB to the compiled library')
+    samples, pcm = fixture()
+    print('Library bytes', Path(LIB._name).stat().st_size)
+    for label, call in [('30 s onsets', lambda: media.tone_onsets(samples)),
+                        ('1 s amplitudes', lambda: amplitudes(pcm))]:
+        with patch.object(tones, '_library', None):
+            expected = call()
+        times = [[], []]
+        for i in range(9):
+            for j in (i % 2, 1 - i % 2):
+                with patch.object(tones, '_library', (None, LIB)[j]):
+                    start = time.process_time_ns()
+                    result = call()
+                    times[j].append((time.process_time_ns() - start) / 1e6)
+                    if result != expected:
+                        raise AssertionError(label)
+        print(label, len(expected), 'matched, Python/Blood median CPU ms',
+              *(round(statistics.median(t), 4) for t in times))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--benchmark']:
+        benchmark()
+    else:
+        unittest.main()
