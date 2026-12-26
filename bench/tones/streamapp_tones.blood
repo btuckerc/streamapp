@@ -64,3 +64,41 @@ pub fn energy(samples: [f32], mut output: [f64]) -> u64 {
     output[0] = total + error
     1
 }
+
+@export("streamapp_verify_v1")
+pub fn verify(pcm: [f32], coeff: [f64], mut out: [f64]) -> u64 {
+    if pcm.len == 0 || coeff.len != 3 || out.len != 4 { return 0 }
+    let a = 0.0f64
+    let b = 0.0f64
+    let c = 0.0f64
+    let d = 0.0f64
+    let e = 0.0f64
+    let f = 0.0f64
+    let total = 0.0f64
+    let error = 0.0f64
+    for i in 0..pcm.len {
+        let v = pcm[i].to_f64()
+        let x = v + coeff[0] * a - b
+        let y = v + coeff[1] * c - d
+        let z = v + coeff[2] * e - f
+        b = a
+        a = x
+        d = c
+        c = y
+        f = e
+        e = z
+        let square = v * v
+        let next = total + square
+        if total >= square {
+            error += (total - next) + square
+        } else {
+            error += (square - next) + total
+        }
+        total = next
+    }
+    out[0] = a * a + b * b - coeff[0] * a * b
+    out[1] = c * c + d * d - coeff[1] * c * d
+    out[2] = e * e + f * f - coeff[2] * e * f
+    out[3] = total + error
+    4
+}

@@ -12,6 +12,7 @@ The temporary directory can be removed after use.
 unset STREAMAPP_TONES_LIB
 python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
+python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
 scratch=$(mktemp -d)
 lib="$scratch/tones.so"
@@ -24,11 +25,12 @@ if [ "$(uname)" = Darwin ]; then lib="$scratch/tones.dylib"; fi
 export STREAMAPP_TONES_LIB="$lib"
 python3 -I bench/tones/test_tones.py
 python3 -I bench/tones/test_energy.py
+python3 -I bench/tones/test_verify.py
 python3 -I bench/tones/test_masked.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
 
-The Goertzel exports take an input pointer and u64 element count, an f64
+The single-frequency Goertzel exports take an input pointer and u64 element count, an f64
 coefficient, then an output pointer and u64 capacity. They return the number
 of f64 powers written. Integer PCM uses complete nonoverlapping 96-sample
 windows. Float PCM uses the entire buffer for each frequency. Python still
@@ -39,6 +41,13 @@ without a coefficient. It writes one compensated sum of squares for nonempty
 input. Python performs the division and square root. Only CPython 3.12–3.14
 uses this export. Other runtimes, older libraries without this symbol and
 nonfinite results use Python's original sum without affecting tone checks.
+
+On the same CPython versions, verification prefers `streamapp_verify_v1`.
+It takes three pointer and u64 length pairs for nonempty f32 PCM, three
+f64 coefficients (440, 880 and 1500 Hz in order) and four f64 outputs.
+It returns four on success, writing three powers and the compensated sum
+of squares in one pass. Python normalizes the results. If unavailable or
+invalid, verification uses the separate tone and RMS paths above.
 
 For audio, only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
 take the native path. Keep samples unchanged during calls. Missing libraries,
@@ -60,3 +69,10 @@ handling, thread entry and exit, and FFI. They exclude module and library
 loading, fixture generation, decode, I/O and report serialization. Run the
 parity checks before use on other targets, especially macOS, where this
 build and floating-point behavior have not been verified.
+
+For verification on Linux x86-64 with CPython 3.13.17 and Blood 0.0.23
+(`--release --opt z`), adding the combined export increased library size
+from 79,896 to 83,992 bytes. On 48,000 mono samples decoded from a synthetic
+three-tone AAC fixture, median CPU time per audio report fell from 0.469 ms
+with separate native calls to 0.143 ms combined (21 interleaved trials of
+30 calls, excluding decode and serialization).
