@@ -7,6 +7,7 @@ Implements the publish subset of RTMP that OBS (librtmp) and FFmpeg use: simple 
 chunk streams, AMF0 connect/releaseStream/FCPublish/createStream/publish, acknowledgements.
 """
 import socket, struct, subprocess, threading
+from bisect import bisect_left
 from pathlib import Path
 
 import media
@@ -187,13 +188,21 @@ class Receiver:
         if threshold is None: return {'error': 'stimulus square not visible in received stream'}
         latencies, missed = [], 0
         first, last = ordered[0]['arrival_ns'] + 1_000_000_000, ordered[-1]['arrival_ns'] - 1_000_000_000
+        # In presentation order, an earlier same-level frame with an equal or later
+        # arrival wins every query the current frame could satisfy. Keep only new maxima.
+        arrivals = ([], [])
+        for frame, mean in zip(ordered, means):
+            records = arrivals[mean >= threshold]
+            arrival = frame['arrival_ns']
+            if not records or arrival > records[-1]:
+                records.append(arrival)
         for event in events:
             t = event['t_ns']
             if not first <= t <= last: continue
-            light = event['level'] == 'light'
-            # First frame in presentation order that shows the new level and arrived after the flip.
-            hit = next((f for f, m in zip(ordered, means) if f['arrival_ns'] >= t and (m >= threshold) == light), None)
-            if hit and hit['arrival_ns'] - t < 850_000_000: latencies.append((hit['arrival_ns'] - t) / 1e6)
+            records = arrivals[event['level'] == 'light']
+            i = bisect_left(records, t)
+            if i < len(records) and records[i] - t < 850_000_000:
+                latencies.append((records[i] - t) / 1e6)
             else: missed += 1
         return {'frames_received': len(ordered), 'flips_measured': len(latencies), 'flips_missed': missed,
                 'glass_to_receiver_ms': media.summary(latencies),
