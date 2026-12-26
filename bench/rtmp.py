@@ -173,16 +173,18 @@ class Receiver:
         self.stopping = True
         self.thread.join(5)
 
-    def latency(self, stimulus: Path, start_requested: int | None) -> dict:
+    def latency(self, stimulus: Path, start_requested: int | None, *,
+                parsed_stimulus: tuple[dict, list[dict]] | None = None) -> dict:
         """Stimulus flip (display-link target time) → arrival of the first coded frame showing it."""
         if self.error: return {'error': self.error}
         if len(self.video) < 30: return {'error': f'only {len(self.video)} frames received'}
-        info = media.facts(self.copy)
+        capture = media.probe_capture(self.copy)
+        info = capture.info
         frames = media.decode_gray(self.copy)
         ordered = sorted(self.video, key=lambda v: v['pts_ms'])
         if len(frames) != len(ordered):
             return {'error': f'decoded {len(frames)} frames but received {len(ordered)}'}
-        header, events = media.stimulus_log(stimulus)
+        header, events = parsed_stimulus if parsed_stimulus is not None else media.stimulus_log(stimulus)
         means, threshold = media.levels(frames, media.mask(header, info['video']['width'], info['video']['height']))
         if threshold is None: return {'error': 'stimulus square not visible in received stream'}
         latencies, missed = [], 0
@@ -198,7 +200,7 @@ class Receiver:
         return {'frames_received': len(ordered), 'flips_measured': len(latencies), 'flips_missed': missed,
                 'glass_to_receiver_ms': media.summary(latencies),
                 'first_frame_after_start_ms': round((ordered[0]['arrival_ns'] - start_requested) / 1e6, 1) if start_requested else None,
-                'received': info, 'av_offset': media.av_offset(self.copy, stimulus)}
+                'received': info, 'av_offset': media.capture_offset(capture, header, (means, threshold))}
 
 
 def calibrate(directory: Path, seconds: float = 8) -> dict:

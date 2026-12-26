@@ -175,11 +175,16 @@ def trial(args, name: str, app: Path, scenario: str, rep: int, directory: Path) 
     }
     if measured and baseline:
         result['above_baseline'] = {k: round(measured[k] - baseline[k], 3) for k in ('host_cpu_cores', 'gpu_energy_mw', 'windowserver_gpu_ms_per_s')}
+    parsed_stimulus = None
     if events.get('recording'):
         recording = Path(events['recording'])
-        result['recording'] = {'file': recording.name, **media.facts(recording)}
-        if base != 'idle': result['recording']['av_offset'] = media.av_offset(recording, stimulus_log)
-    if receiver: result['stream'] = receiver.latency(stimulus_log, events.get('start_requested'))
+        capture = media.probe_capture(recording)
+        result['recording'] = {'file': recording.name, **capture.info}
+        if base != 'idle':
+            parsed_stimulus = media.stimulus_log(stimulus_log)
+            result['recording']['av_offset'] = media.capture_offset(capture, parsed_stimulus[0])
+    if receiver:
+        result['stream'] = receiver.latency(stimulus_log, events.get('start_requested'), parsed_stimulus=parsed_stimulus)
     return result
 
 
