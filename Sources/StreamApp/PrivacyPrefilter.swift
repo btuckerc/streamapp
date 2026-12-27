@@ -12,7 +12,7 @@ struct PrivacyPrefilter {
         // Shift-And over short prefixes, ignoring whitespace and label separators.
         // Include every symbol the OCR variants can turn into one of these letters.
         let substitutions: [Character: String] = ["a": "83@", "e": "&", "s": "$5", "o": "0",
-                                                 "l": "1|!", "x": "&@$|!()[]{}"]
+                                                 "l": "1|!", "x": "&@$|!()[]{}<'%"]
         var offset = 0
         for stem in ["ap", "sec", "tok", "pas", "pwd", "acc", "pri", "str", "sig",
                      "ak", "asi", "gh", "gi", "sk", "rk", "xo", "ht", "ai", "sg", "ey", "aut",
