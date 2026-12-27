@@ -99,6 +99,32 @@ final class AudioMixer: @unchecked Sendable {
         if echo { echoStatus = canceller == nil ? "Bypassed: echo processor unavailable" : "Waiting for playback reference" }
     }
 
+    /// The converter supplies interleaved stereo. Clip in absolute frame time so
+    /// even an oversized input touches each live slot at most once.
+    static func writeStereo(_ pointer: UnsafePointer<Float>, frames: Int, first: Int64, boundary: Int64,
+                            into samples: inout [Float], positions: UnsafeMutableBufferPointer<Int64>? = nil) {
+        precondition(boundary >= 0)
+        let capacity = samples.count / 2
+        let start = max(first, boundary)
+        let end = min(first + Int64(frames), boundary + Int64(capacity))
+        guard start < end else { return }
+
+        let source = pointer + 2 * Int(start - first)
+        let slot = Int(start % Int64(capacity))
+        let count = Int(end - start)
+        let head = min(count, capacity - slot)
+        samples.withUnsafeMutableBufferPointer { buffer in
+            let destination = buffer.baseAddress!
+            (destination + 2 * slot).update(from: source, count: 2 * head)
+            if head < count {
+                destination.update(from: source + 2 * head, count: 2 * (count - head))
+            }
+        }
+        guard let positions, !positions.isEmpty else { return }
+        for i in 0..<head { positions[slot + i] = start + Int64(i) }
+        for i in head..<count { positions[i - head] = start + Int64(i) }
+    }
+
     /// Separate routing: reference audio never enters the broadcast system bus.
     func appendReference(_ sample: CMSampleBuffer) throws {
         lock.lock()
@@ -120,13 +146,9 @@ final class AudioMixer: @unchecked Sendable {
             if let nextReferencePosition, abs(first - nextReferencePosition) <= 2 { first = nextReferencePosition }
             nextReferencePosition = first + Int64(frames)
             let boundary = max(0, cursor - AudioSync.frames(configuration.microphoneSyncOffsetMs))
-            for frame in 0..<frames {
-                let position = first + Int64(frame)
-                guard position >= boundary, position < boundary + Int64(Self.capacity) else { continue }
-                let slot = Int(position % Int64(Self.capacity))
-                referencePositions[slot] = position
-                reference[slot * 2] = pointer[frame * 2]
-                reference[slot * 2 + 1] = pointer[frame * 2 + 1]
+            referencePositions.withUnsafeMutableBufferPointer { positions in
+                Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary,
+                                 into: &reference, positions: positions)
             }
         }
     }
@@ -261,15 +283,13 @@ final class AudioMixer: @unchecked Sendable {
                 nextMicrophonePosition = first + Int64(frames)
             }
             let boundary = max(0, cursor - AudioSync.frames(isMicrophone ? configuration.microphoneSyncOffsetMs : configuration.systemAudioSyncOffsetMs))
-            for frame in 0..<frames {
-                let position = first + Int64(frame)
-                guard position >= boundary, position < boundary + Int64(Self.capacity) else { continue }
-                let index = Int(position % Int64(Self.capacity)) * 2
-                if isMicrophone {
-                    microphone[index] = pointer[frame * 2]; microphone[index + 1] = pointer[frame * 2 + 1]
-                    if !microphonePositions.isEmpty { microphonePositions[index / 2] = position }
+            if isMicrophone {
+                microphonePositions.withUnsafeMutableBufferPointer { positions in
+                    Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary,
+                                     into: &microphone, positions: positions)
                 }
-                else { system[index] = pointer[frame * 2]; system[index + 1] = pointer[frame * 2 + 1] }
+            } else {
+                Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary, into: &system)
             }
         }
     }
