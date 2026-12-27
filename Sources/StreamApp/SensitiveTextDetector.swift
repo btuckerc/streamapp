@@ -19,6 +19,7 @@ struct SensitiveTextDetector {
         try! NSRegularExpression(pattern: #"(?<!\S)-[-_]?\s*(?:api[-_]key|pass\s*wo\s*[ritl]\s*d|passwd|client[-_]secret|(?:access[-_]|auth[-_])?token)\s+(?!--)\S+"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{24,}|hf_[A-Za-z0-9]{24,})\b"#),
         try! NSRegularExpression(pattern: #"\blive[_ -]\d{4,}[_ -][a-z0-9_-]{12,}"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\bSG\.[a-z0-9_-]{16,}\.[a-z0-9_-]{24,}"#, options: [.caseInsensitive]),
         // Vision sometimes drops underscores entirely, or sees a colon as two dots.
         try! NSRegularExpression(pattern: #"\bgh[pousr][A-Za-z0-9_]{20,}\b"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\bauthoriz[a3]tion[.:'\x{2019} ]+(?:be[a3]\s*r\s*e\s*r|basic|token)\s*\S+"#, options: [.caseInsensitive]),
@@ -237,6 +238,11 @@ struct SensitiveTextDetector {
         }
         if let start { words.append(start..<line.endIndex) }
         guard !words.isEmpty else { return nil }
+        // A closing bracket or vertical rule may be a separate OCR word.
+        // Accept it only following a complete label and before a separate value.
+        if words.count > 1, let last = words.last, ["]", "|", "I", "l"].contains(line[last]) {
+            words.removeLast()
+        }
         let tail = words.suffix(2).map { line[$0] }.joined()
         guard Self.labelPattern.firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) != nil else { return nil }
         var first = words.count - min(2, words.count)

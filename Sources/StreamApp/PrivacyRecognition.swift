@@ -59,6 +59,28 @@ extension PrivacyScanner {
         return value.startIndex..<value.endIndex
     }
 
+    /// OCR sometimes returns a token and a permissions or status column in
+    /// one observation. Require both a long, mixed token and an independently
+    /// localized gap wider than a glyph. Ignore ordinary spaces inside values.
+    private static let columnSuffix = try! NSRegularExpression(pattern:
+        #"[A-Za-z0-9_+/-]{18,}(\s+)[A-Za-z]{3,}(?:\s+[A-Za-z]{2,}){0,2}$"#)
+    private static func columnEnd(_ candidate: VNRecognizedText, full: (CGRect) -> CGRect,
+                                  aspect: CGFloat) -> CGFloat? {
+        let text = candidate.string
+        guard text.utf8.count >= 22, text.contains(" "),
+              !text.contains(where: { ":=\"'".contains($0) }),
+              let match = columnSuffix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let space = Range(match.range(at: 1), in: text),
+              let token = Range(match.range, in: text),
+              text[token.lowerBound..<space.lowerBound].contains(where: \.isUppercase),
+              text[token.lowerBound..<space.lowerBound].contains(where: \.isLowercase),
+              let left = try? candidate.boundingBox(for: text.startIndex..<space.lowerBound),
+              let right = try? candidate.boundingBox(for: space.upperBound..<text.endIndex) else { return nil }
+        let a = full(left.boundingBox), b = full(right.boundingBox)
+        guard !a.isEmpty, !b.isEmpty, b.minX - a.maxX >= 1.1 * max(a.height, b.height) * aspect else { return nil }
+        return a.maxX
+    }
+
     /// Recognizes the whole image (`regions` nil) or only `regions` (normalized, bottom-left), copied
     /// into one atlas so a single request reads them all: Vision's cost per request dwarfs a small
     /// region's. `windows`: visible window rects front to back, in the same normalized coordinates;
@@ -85,6 +107,8 @@ extension PrivacyScanner {
             var record = OCRRecord(line: OCRLine(box: box), matches: [])
             record.line.pane = windows.first { $0.contains(CGPoint(x: box.midX, y: box.midY)) } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
             let couldContinue = detector.couldContinueSecret(text)
+            let aspect = CGFloat(CVPixelBufferGetHeight(pixelBuffer)) / CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+            record.line.columnEnd = columnEnd(candidate, full: full, aspect: aspect)
             record.line.rawStartCouldContinue = couldContinue
             record.line.startsNewField = detector.startsNewField(text)
             if !record.line.startsNewField, text.contains(".") {
@@ -138,6 +162,12 @@ extension PrivacyScanner {
                 // Only an open credential can seed a wrap. Neither a completed inline
                 // field nor a personal-info match owns the token on the next row.
                 if found.endsInCredential && range == found.ranges.last { record.line.secret = b }
+            }
+            if let edge = record.line.columnEnd, found.endsInCredential, let last = record.matches.last,
+               edge > last.minX, edge < last.maxX {
+                record.matches[record.matches.count - 1].size.width = edge - last.minX
+                record.line.endsInCredential = false
+                record.line.secret = nil
             }
             record.line.continuations = segments(of: candidate, box: box, windows: windows, full: full)
                 .filter { part in
@@ -284,6 +314,7 @@ extension PrivacyScanner {
         var readableLabel = false
         var prompt = false
         var isProse = false
+        var columnEnd: CGFloat?
     }
 
     /// Lines hidden by their neighbours, in Vision's normalized, bottom-left-origin coordinates.
@@ -321,7 +352,8 @@ extension PrivacyScanner {
         /// Hides `line`, continuing the row from `anchor`, with the gap between them: text OCR dropped
         /// there (a pointer over the secret splits its row) belongs to the same run.
         func hide(_ line: Int, after anchor: CGRect) {
-            let b = lines[line].box
+            var b = lines[line].box
+            if let edge = lines[line].columnEnd, edge > b.minX, edge < b.maxX { b.size.width = edge - b.minX }
             let run = b.minX > anchor.maxX ? CGRect(x: anchor.maxX, y: b.minY, width: b.maxX - anchor.maxX, height: b.height) : b
             if !hidden.contains(run) { hidden.append(run) }
             lines[line].secret = lines[line].secret.map { $0.union(b) } ?? b
@@ -329,12 +361,23 @@ extension PrivacyScanner {
         /// Hides the lines continuing `line`'s row to the right, each within two text heights of the last.
         func extendRow(_ line: Int) {
             var current = line, seen: Set<Int> = [line]
-            while let right = next(after: lines[current].box, of: current, reach: 2 * lines[current].box.height * aspect),
+            while lines[current].columnEnd == nil, let right = next(after: lines[current].box, of: current, reach: 2 * lines[current].box.height * aspect),
                   !lines[right].startsNewField, seen.insert(right).inserted {
                 if lines[right].isProse,
                    lines[right].box.minX - lines[current].box.maxX > lines[current].box.height * aspect { break }
                 hide(right, after: lines[current].box); current = right
             }
+        }
+        // A table can have larger gutters. Require three independently
+        // recognized name/value pairs with aligned value starts in the same
+        // pane. A lone label must never reach across a wide gap.
+        var pairs: [Int: Int] = [:]
+        for i in lines.indices {
+            guard let l = lines[i].labelBox, !lines[i].prompt,
+                  let j = next(after: l, of: i, reach: 12 * l.height * aspect),
+                  lines[j].rawStartCouldContinue == true, !lines[j].startsNewField,
+                  lines[j].labelBox == nil, lines[j].box.width >= 4 * l.height * aspect else { continue }
+            pairs[i] = j
         }
         for index in lines.indices {
             guard let l = lines[index].labelBox else { continue }
@@ -342,6 +385,13 @@ extension PrivacyScanner {
                 if lines[value].startsNewField && lines[index].prompt { continue }
                 hide(value, after: l); extendRow(value)
                 if !lines[index].readableLabel { labels.append(l) }
+            } else if let value = pairs[index], pairs.count >= 3,
+                      Set(pairs.values.filter({ other in
+                          sharesPane(lines[value], lines[other]) &&
+                          abs(lines[value].box.minX - lines[other].box.minX) <= l.height * aspect
+                      })).count >= 3 {
+                hide(value, after: lines[value].box)
+                extendRow(value)
             } else if !lines[index].prompt {
                 lines[index].secret = lines[index].secret.map { $0.union(l) } ?? l
                 if !lines[index].readableLabel { wrappedLabels.append((index, l)) }

@@ -15,7 +15,7 @@ struct PrivacyPrefilter {
                                                  "l": "1|!", "x": "&@$|!()[]{}"]
         var offset = 0
         for stem in ["ap", "sec", "tok", "pas", "pwd", "acc", "pri", "str", "sig",
-                     "ak", "asi", "gh", "gi", "sk", "rk", "xo", "htt", "aiz", "ey", "aut",
+                     "ak", "asi", "gh", "gi", "sk", "rk", "xo", "ht", "ai", "sg", "ey", "aut",
                      "bea", "gl", "np", "hf", "liv"] {
             starts |= 1 << offset
             for letter in stem {

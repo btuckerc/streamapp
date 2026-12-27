@@ -61,6 +61,23 @@ struct PrivacyRecognitionTests {
         #expect(!detector.startsNewField("bW9yZQ=="))
     }
 
+    @Test func wideGuttersNeedCorroboratingRows() {
+        typealias Line = PrivacyScanner.OCRLine
+        var lines: [Line] = [], values: [CGRect] = []
+        for i in 0..<3 {
+            let label = CGRect(x: 0.05, y: 0.8 - Double(i) * 0.15, width: 0.15, height: 0.04)
+            let value = label.offsetBy(dx: 0.4, dy: 0).insetBy(dx: -0.03, dy: 0)
+            lines += [Line(box: label, labelBox: label, readableLabel: true),
+                      Line(box: value, rawStartCouldContinue: true)]
+            values.append(value)
+        }
+        #expect(PrivacyScanner.contextualRedactions(Array(lines.prefix(4)), aspect: 1).isEmpty)
+        #expect(PrivacyScanner.contextualRedactions(lines, aspect: 1) == values)
+        lines[5].startsNewField = true
+        #expect(PrivacyScanner.contextualRedactions(lines, aspect: 1).isEmpty)
+        #expect(detector.secretLabelRange(in: "settings[ API KEY ]") != nil)
+    }
+
     @Test func disjointWindowsDoNotShareAValueOrWrap() {
         typealias Line = PrivacyScanner.OCRLine
         let left = CGRect(x: 0, y: 0, width: 0.5, height: 1)
@@ -87,7 +104,8 @@ extension PrivacyRecognitionTests {
         #expect(!filter.needsCheck("Build finished in 12 ms"))
         let roots = ["API_KEY", "8pi k&y", "PASSWORD", "passphrase", "pwd", "private-key",
                      "account_token", "secret", "auth_token", "stream-key", "signingKey", "access-key"]
-        let seeds = ["github pat " + String(repeating: "a", count: 24), "ghp_" + String(repeating: "v", count: 35), "live_123456_abcdefghijklmn",
+        let seeds = ["SG." + String(repeating: "t", count: 22) + "." + String(repeating: "4Z", count: 20),
+                     "github pat " + String(repeating: "a", count: 24), "ghp_" + String(repeating: "v", count: 35), "live_123456_abcdefghijklmn",
                      "Authorization: Basic dGVzdDox", "Bearer longMixedHeader",
                      "a@b.example", "718 555 0100", "4111-1111-1111-1111",
                      "sk-live-noisytokenwith42", "-----BEGIN PRIVATE KEY-----",
