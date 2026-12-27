@@ -144,6 +144,49 @@ struct AECPipelineTests {
         #expect(actual[1920] == 0.2 && actual[1921] == -0.1) // Expired reference is not replayed.
     }
 
+    @Test func mixedPullAcrossRingWrapMatchesSplitPullsAndClearsBothBuses() throws {
+        let time = CMClockGetTime(CMClockGetHostTimeClock())
+        let prefix = 96_000 - 137 // Wrap inside the first echo block.
+        let mic = try sample(time: time, frames: 4800, left: 0.8, right: -0.3)
+        let system = try sample(time: time, frames: 4800, left: 0.6, right: 0.1)
+        let reference = try sample(time: time, frames: 960, left: 0.1, right: -0.1)
+        var settings = configuration()
+        settings.microphoneEchoCancellationEnabled = false
+        let whole = AudioMixer(), split = AudioMixer()
+        for mixer in [whole, split] {
+            mixer.reset(configuration: settings, synthetic: false, epoch: time.seconds - Double(prefix) / 48_000)
+            var silence = [Float](repeating: 0, count: prefix * 2)
+            silence.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+            var active = settings
+            active.microphoneEchoCancellationEnabled = true
+            active.microphoneCompressionEnabled = true
+            active.systemAudioDucking = .medium
+            mixer.configure(active)
+            try mixer.append(mic, microphone: true)
+            try mixer.append(system, microphone: false)
+            try mixer.appendReference(reference)
+        }
+
+        var expected = [Float](repeating: 0, count: 9600)
+        var actual = expected
+        expected.withUnsafeMutableBufferPointer { whole.pull(into: $0) }
+        actual.withUnsafeMutableBufferPointer { buffer in
+            split.pull(into: UnsafeMutableBufferPointer(rebasing: buffer[..<274]))
+            #expect(split.echoCancellationStatus == "Active")
+            split.pull(into: UnsafeMutableBufferPointer(rebasing: buffer[274...]))
+        }
+        #expect(actual.map(\.bitPattern) == expected.map(\.bitPattern))
+        #expect(whole.echoCancellationStatus == "Bypassed: playback reference missing or stale")
+        let a = whole.levels, b = split.levels
+        #expect(a == b)
+        #expect(a.microphone.peak > 0 && a.system.peak > 0 && a.gainReduction > 0)
+
+        whole.configure(settings)
+        var nextLap = [Float](repeating: 1, count: 96_000 * 2)
+        nextLap.withUnsafeMutableBufferPointer { whole.pull(into: $0) }
+        #expect(nextLap.allSatisfy { $0 == 0 })
+    }
+
     @Test func toggleCannotReuseOldReference() throws {
         let time = CMClockGetTime(CMClockGetHostTimeClock())
         let mic = try sample(time: time, frames: 960, left: 0.2, right: -0.1)
