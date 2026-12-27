@@ -5,6 +5,99 @@ import EchoCancellation
 @testable import StreamApp
 
 struct AECPipelineTests {
+    @Test func echoBlockMatchesAbsolutePositionsAcrossWrapAndGaps() {
+        let capacity = 997
+        let samples = (0..<(capacity * 2)).map { Float($0 + 1) }
+        var block = [Float](repeating: -1, count: 960)
+        for slot in [0, 137, capacity - 480, capacity - 479, capacity - 1] {
+            let start = Int64(capacity * 10 + slot)
+            for gaps in [[], [0], [479], [1, 137, 478], Array(0..<480)] {
+                var positions = [Int64](repeating: -1, count: capacity)
+                var expected = [Float](repeating: 0, count: 960)
+                for frame in 0..<480 {
+                    let position = start + Int64(frame)
+                    let index = Int(position % Int64(capacity))
+                    if gaps.contains(frame) {
+                        positions[index] = position - Int64(capacity)
+                    } else {
+                        positions[index] = position
+                        expected[2 * frame] = samples[2 * index]
+                        expected[2 * frame + 1] = samples[2 * index + 1]
+                    }
+                }
+                let complete = AudioMixer.readEchoBlock(at: start, samples: samples, positions: positions, into: &block)
+                #expect(complete == gaps.isEmpty)
+                #expect(block == expected)
+            }
+        }
+    }
+
+    @Test func echoBlockMatchesScalarBitsForRandomRings() {
+        var seed: UInt64 = 0x748c_fab1_2309_87de
+        func random() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return seed >> 16
+        }
+        for trial in 0..<1000 {
+            let capacity = trial.isMultiple(of: 5) ? 480 : 480 + Int(random() % 521)
+            let start = trial == 0 ? Int64.max - 479 : Int64(random())
+            var samples = (0..<(2 * capacity)).map { _ in Float(bitPattern: UInt32(truncatingIfNeeded: random())) }
+            samples[0] = Float(bitPattern: 0x7fa1_2345)
+            samples[1] = -0.0
+            var positions = [Int64](repeating: -1, count: capacity)
+            var expected = [UInt32](repeating: 0, count: 960)
+            var complete = true
+            for frame in 0..<480 {
+                let absolute = start + Int64(frame)
+                let slot = Int(absolute % Int64(capacity))
+                switch trial % 4 {
+                case 0: positions[slot] = absolute
+                case 1: positions[slot] = absolute - Int64(capacity)
+                default:
+                    switch random() % 8 {
+                    case 0: positions[slot] = absolute + Int64(capacity)
+                    case 1: positions[slot] = absolute ^ (1 << 48)
+                    case 2: break
+                    default: positions[slot] = absolute
+                    }
+                }
+                if positions[slot] == absolute {
+                    expected[2 * frame] = samples[2 * slot].bitPattern
+                    expected[2 * frame + 1] = samples[2 * slot + 1].bitPattern
+                } else {
+                    complete = false
+                }
+            }
+            // Exercise copy-on-write when the input and destination share storage.
+            var block = capacity == 480 ? samples : [Float](repeating: .nan, count: 960)
+            let result = AudioMixer.readEchoBlock(at: start, samples: samples, positions: positions, into: &block)
+            #expect(result == complete, "trial \(trial)")
+            #expect(block.map(\.bitPattern) == expected, "trial \(trial)")
+        }
+    }
+
+    @Test func deviceResetDiscardsReferenceAndResumesAtPartialPull() throws {
+        let time = CMClockGetTime(CMClockGetHostTimeClock())
+        let mixer = AudioMixer()
+        mixer.reset(configuration: configuration(), synthetic: false, epoch: time.seconds)
+        try mixer.appendReference(sample(time: time, frames: 1440, left: 0, right: 0))
+        try mixer.append(sample(time: time, frames: 1440, left: 0.3, right: -0.2), microphone: true)
+        var partial = [Float](repeating: 0, count: 274)
+        partial.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(mixer.echoCancellationStatus == "Active")
+        mixer.silenceMicrophone()
+        let resumed = CMTimeAdd(time, CMTime(value: 137, timescale: 48_000))
+        try mixer.append(sample(time: resumed, frames: 960, left: 0.2, right: -0.1), microphone: true)
+        var block = [Float](repeating: 0, count: 960)
+        block.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(block[0] == 0.2 && block[1] == -0.1)
+        #expect(mixer.echoCancellationStatus == "Bypassed: playback reference missing or stale")
+        let next = CMTimeAdd(resumed, CMTime(value: 480, timescale: 48_000))
+        try mixer.appendReference(sample(time: next, frames: 480, left: 0, right: 0))
+        block.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(mixer.echoCancellationStatus == "Active")
+    }
+
     @Test func referenceNeverLeaksIntoSystemMixAndMissingReferencePreservesStereo() throws {
         let time = CMClockGetTime(CMClockGetHostTimeClock())
         let mic = try sample(time: time, frames: 960, left: 0.2, right: -0.1)

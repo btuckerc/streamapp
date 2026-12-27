@@ -742,7 +742,7 @@ struct StudioSettings: View {
             Section {
                 setting("Privacy shield", \.privacyShieldEnabled) {
                     Toggle("Privacy shield", isOn: $model.configuration.privacyShieldEnabled)
-                }.help("Output runs about 0.5 s behind while it's on. Small, brief, or stylized text can be missed.")
+                }.help("Output runs about \(PrivacyTimeline.delayLabel) behind while it's on. Small, brief, or stylized text can be missed.")
                 if model.configuration.privacyShieldEnabled {
                     setting("Also hide email, phone, card, and SSN", \.privacyHidesPersonalInfo) {
                         Toggle("Also hide email, phone, card, and SSN patterns", isOn: $model.configuration.privacyHidesPersonalInfo)
@@ -768,7 +768,7 @@ struct StudioSettings: View {
             } header: {
                 Text("Privacy")
             } footer: {
-                Text("Hides API keys, tokens, and private keys that appear on screen\(model.configuration.privacyShieldEnabled ? "; output runs about 0.5 s behind" : ""). A safety net, not a guarantee.")
+                Text("Hides API keys, tokens, and private keys that appear on screen\(model.configuration.privacyShieldEnabled ? "; output runs about \(PrivacyTimeline.delayLabel) behind" : ""). Small or brief text can still be missed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.formStyle(.grouped).disabled(engine.isRunning || model.busy)

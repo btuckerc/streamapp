@@ -16,6 +16,71 @@ extension PrivacyScanner {
             ([line.labelBox, line.secret].compactMap { $0 } + line.continuations + matches).reduce(line.box) { $0.union($1) }
         }
     }
+    // Only leave a name visible when its ending is legible. The detector is
+    // intentionally looser: a suffix may be a value with a missing operator.
+    static func isReadableLabel(_ name: Substring) -> Bool {
+        let trimmed = name.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'=:")))
+        guard !trimmed.contains(where: { "=:/@".contains($0) }) else { return false }
+        let compact = trimmed.lowercased().filter { !$0.isWhitespace && !"_-".contains($0) }
+        guard ["key", "secret", "token", "password", "passwd", "pwd", "passphrase", "authorization"]
+            .contains(where: { compact.hasSuffix($0) }) else { return false }
+        if compact == "authorization" || compact == "proxyauthorization" { return true }
+        return SensitiveTextDetector().secretLabelRange(in: compact) != nil
+    }
+
+    /// Locate a value within a positive match. A colon in a scheme and an
+    /// equals sign in base64 padding must never remove the start of the secret.
+    private static let clearPrefix = try! NSRegularExpression(pattern:
+        #"^(?:(?:[a-z][a-z.-]*\s+)?-[-_]?\s*(?:api[-_]key|pass\s*wo\s*[ritl]\s*d|passwd|client[-_]secret|(?:access[-_]|auth[-_])?token)|(?:(?:proxy-)?authoriz[a3]tion[.:'\x{2019} ]+)?(?:be[a3]\s*r\s*e\s*r|basic))(?=\s+\S)"#,
+        options: [.caseInsensitive])
+
+    // Vision's fast recognizer often splits a colon into two dots or a
+    // dot and an apostrophe. Require both marks and a recognized name.
+    private static let brokenColon = try! NSRegularExpression(pattern:
+        #"^([A-Za-z_][\w-]*(?:\s+[A-Za-z_][\w-]*){0,3})\s*(?:\.[.'’]|['’]\.)(?=\s+\S)"#)
+
+    static func valueRange(in match: Substring) -> Range<String.Index>? {
+        let text = String(match)
+        if let prefix = clearPrefix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let range = Range(prefix.range, in: text) {
+            let end = match.index(match.startIndex, offsetBy: text.distance(from: text.startIndex, to: range.upperBound))
+            return end..<match.endIndex
+        }
+        if let prefix = brokenColon.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let name = Range(prefix.range(at: 1), in: text), isReadableLabel(text[name]),
+           let range = Range(prefix.range, in: text) {
+            let end = match.index(match.startIndex, offsetBy: text.distance(from: text.startIndex, to: range.upperBound))
+            return end..<match.endIndex
+        }
+        guard let op = match.firstIndex(where: { $0 == ":" || $0 == "=" }),
+              isReadableLabel(match[..<op]) else { return nil }
+        let value = match[match.index(after: op)...]
+        guard !value.hasPrefix("//"), value.contains(where: { !$0.isWhitespace && $0 != "=" }) else { return nil }
+        return value.startIndex..<value.endIndex
+    }
+
+    /// OCR sometimes returns a token and a permissions or status column in
+    /// one observation. Require both a long, mixed token and an independently
+    /// localized gap wider than a glyph. Ignore ordinary spaces inside values.
+    private static let columnSuffix = try! NSRegularExpression(pattern:
+        #"[A-Za-z0-9_+/-]{18,}(\s+)[A-Za-z]{3,}(?:\s+[A-Za-z]{2,}){0,2}$"#)
+    private static func columnEnd(_ candidate: VNRecognizedText, full: (CGRect) -> CGRect,
+                                  aspect: CGFloat) -> CGFloat? {
+        let text = candidate.string
+        guard text.utf8.count >= 22, text.contains(" "),
+              !text.contains(where: { ":=\"'".contains($0) }),
+              let match = columnSuffix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let space = Range(match.range(at: 1), in: text),
+              let token = Range(match.range, in: text),
+              text[token.lowerBound..<space.lowerBound].contains(where: \.isUppercase),
+              text[token.lowerBound..<space.lowerBound].contains(where: \.isLowercase),
+              let left = try? candidate.boundingBox(for: text.startIndex..<space.lowerBound),
+              let right = try? candidate.boundingBox(for: space.upperBound..<text.endIndex) else { return nil }
+        let a = full(left.boundingBox), b = full(right.boundingBox)
+        guard !a.isEmpty, !b.isEmpty, b.minX - a.maxX >= 1.1 * max(a.height, b.height) * aspect else { return nil }
+        return a.maxX
+    }
+
     /// Recognizes the whole image (`regions` nil) or only `regions` (normalized, bottom-left), copied
     /// into one atlas so a single request reads them all: Vision's cost per request dwarfs a small
     /// region's. `windows`: visible window rects front to back, in the same normalized coordinates;
@@ -41,24 +106,83 @@ extension PrivacyScanner {
             let text = candidate.string, box = full(observation.boundingBox)
             var record = OCRRecord(line: OCRLine(box: box), matches: [])
             record.line.pane = windows.first { $0.contains(CGPoint(x: box.midX, y: box.midY)) } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-            record.line.rawStartCouldContinue = detector.couldContinueSecret(text)
+            let couldContinue = detector.couldContinueSecret(text)
+            let aspect = CGFloat(CVPixelBufferGetHeight(pixelBuffer)) / CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+            record.line.columnEnd = columnEnd(candidate, full: full, aspect: aspect)
+            record.line.rawStartCouldContinue = couldContinue
+            record.line.startsNewField = detector.startsNewField(text)
+            if !record.line.startsNewField, text.contains(".") {
+                record.line.startsNewField = brokenColon.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+            }
+            // Short lowercase phrases often belong to a separate neighboring
+            // column. Keep close fragments and anything token-like eligible.
+            record.line.isProse = !couldContinue && text.contains(where: \.isWhitespace)
+                && text.allSatisfy { $0.isLowercase || $0.isWhitespace }
             // The line's mean glyph advance: long lines of one pane agreeing on it establish a monospace grid.
             if text.count >= 16 { record.line.advance = box.width / CGFloat(text.count) }
-            if let label = detector.secretLabelRange(in: text) {
-                record.line.labelBox = (try? candidate.boundingBox(for: label)).map { full($0.boundingBox) } ?? box
+            let code = detector.codeContext(text)
+            record.line.codeLabel = code.label
+            record.line.codeValue = code.value
+            let needsCheck = PrivacyPrefilter.shared.needsCheck(text)
+            let found = needsCheck ? detector.localizedOCRRanges(in: text, hidesPersonalInfo: hidesPersonalInfo)
+                                   : (ranges: [], endsInCredential: false)
+            // A recognized value already extends across nearby fragments. Do not
+            // also treat its label and value as an empty field with a wider reach.
+            if needsCheck, !found.endsInCredential, let label = detector.secretLabelRange(in: text) {
+                let bounds = (try? candidate.boundingBox(for: label)).map { full($0.boundingBox) }
+                record.line.labelBox = bounds?.isEmpty == false ? bounds : box
+                record.line.readableLabel = bounds?.isEmpty == false && isReadableLabel(text[label])
+                // A bare field name ending a sentence may be a prompt. It can
+                // still pair with a value beside it, but shouldn't seed a chain
+                // of masks on unrelated rows below the sentence.
+                let words = text[label].split(whereSeparator: \.isWhitespace)
+                if words.count >= 3, let last = words.last, words.allSatisfy({ $0.allSatisfy(\.isLowercase) }) {
+                    record.line.prompt = detector.secretLabelRange(in: String(last)) != nil
+                }
             }
-            let found = detector.ocrRanges(in: text, hidesPersonalInfo: hidesPersonalInfo)
+            // Explicit captures are independent of the broad OCR matcher and
+            // cannot seed a row continuation or truncate one of its matches.
+            for value in detector.explicitValues(in: text) {
+                let bounds = (try? candidate.boundingBox(for: value)).map { full($0.boundingBox) }
+                record.matches.append(bounds.flatMap { $0.isEmpty ? nil : $0 } ?? box)
+            }
             record.line.endsInCredential = found.endsInCredential
-            record.line.opensPrivateKey = found.endsInCredential && detector.opensPrivateKey(text)
             for range in found.ranges {
                 // A detected secret must never pass unredacted: if Vision cannot localize the
                 // matched range, hide the whole recognized line instead.
-                let b = (try? candidate.boundingBox(for: range)).map { full($0.boundingBox) } ?? box
-                record.matches.append(b)
-                record.line.secret = record.line.secret.map { $0.union(b) } ?? b
+                let broad = (try? candidate.boundingBox(for: range)).map { full($0.boundingBox) }
+                let b = broad.flatMap { $0.isEmpty ? nil : $0 } ?? box
+                // Preserve the original height and right edge, and the original
+                // wrap anchor even when masking only the value. Never estimate
+                // a position from the length of a possibly proportional string.
+                if let broad, let value = valueRange(in: text[range]),
+                   let bounds = (try? candidate.boundingBox(for: value)).map({ full($0.boundingBox) }),
+                   !bounds.isEmpty, bounds.intersects(broad), bounds.minX > broad.minX {
+                    // A pointer can erase the first few letters for OCR. Cover
+                    // the resulting gap back to the assignment operator as well.
+                    let op = text.index(before: value.lowerBound)..<value.lowerBound
+                    let edge = (try? candidate.boundingBox(for: op)).map { full($0.boundingBox).maxX }
+                    let start = max(broad.minX, min(bounds.minX, edge ?? broad.minX))
+                    record.matches.append(CGRect(x: start, y: broad.minY,
+                                                 width: max(bounds.maxX, broad.maxX) - start, height: broad.height))
+                } else {
+                    record.matches.append(b)
+                }
+                // Only an open credential can seed a wrap. Neither a completed inline
+                // field nor a personal-info match owns the token on the next row.
+                if found.endsInCredential && range == found.ranges.last { record.line.secret = b }
+            }
+            if let edge = record.line.columnEnd, found.endsInCredential, let last = record.matches.last,
+               edge > last.minX, edge < last.maxX {
+                record.matches[record.matches.count - 1].size.width = edge - last.minX
+                record.line.endsInCredential = false
+                record.line.secret = nil
             }
             record.line.continuations = segments(of: candidate, box: box, windows: windows, full: full)
-                .filter { detector.couldContinueSecret(String(text[$0.range])) }.map(\.box)
+                .filter { part in
+                    part.range == text.startIndex..<text.endIndex
+                        ? couldContinue : detector.couldContinueSecret(String(text[part.range]))
+                }.map(\.box)
             records.append(record)
         }
         return records
@@ -147,8 +271,10 @@ extension PrivacyScanner {
     }
     /// Context over the whole image's records, then row merging. `aspect` is buffer height / width.
     static func redactions(_ records: [OCRRecord], aspect: CGFloat) -> [CGRect] {
-        let tails = wrapTails(records, aspect: aspect).map(\.rect)
-        return mergeRows(records.flatMap(\.matches) + contextualRedactions(records.map(\.line), aspect: aspect) + tails, aspect: aspect)
+        let lines = records.map(\.line)
+        let context = contextualRedactions(lines, aspect: aspect)
+        let tails = wrapTails(lines, context: context).map(\.rect)
+        return mergeRows(records.flatMap(\.matches) + context + tails, aspect: aspect)
     }
 
     /// Fast OCR joins text from adjacent windows into one observation. An observation crossing a
@@ -183,48 +309,62 @@ extension PrivacyScanner {
         var box: CGRect
         /// The credential label ending this line (`OPENROUTER_API_KEY=`), when the line ends in one.
         var labelBox: CGRect?
-        /// Sensitive text in this line: matched ranges, a label's own value, or a wrapped remainder.
+        /// Open credential, a label's own value, or a wrapped remainder.
         var secret: CGRect?
         /// The line's text ends in a credential (its secret runs to the line's end).
         var endsInCredential = false
-        /// The line is a private key's header, so the key is on the rows below.
-        var opensPrivateKey = false
         /// Parts of the line (split at window edges) that could be the wrapped remainder of a secret.
         var continuations: [CGRect] = []
         var rawStartCouldContinue: Bool?
         var advance: CGFloat?
         var pane: CGRect?
+        var startsNewField = false
+        /// Only set when the recognized name and its location are both known.
+        var readableLabel = false
+        var prompt = false
+        var isProse = false
+        var columnEnd: CGFloat?
+        var codeLabel = false
+        var codeValue = false
     }
 
     /// Lines hidden by their neighbours, in Vision's normalized, bottom-left-origin coordinates.
     /// `aspect` is buffer height / width, so a text height converts to x units.
     /// Fast OCR splits a row at wide gaps and misread characters: a credential label hides the nearest
-    /// line starting to its right on the same row, within a few label heights, and the label itself;
+    /// line starting to its right on the same row, within a few label heights, plus the label when ambiguous;
     /// a value or credential running to its line's end hides the next line to its right within two
     /// text heights, and so on along the row. A label with no
     /// value beside it ends its line, so its value wrapped below. A secret may wrap: the nearest
     /// token-like row directly below that starts at (or left of) the start of the secret's text — or
     /// of a label just left of it — is hidden too, and so on down. Fast OCR interpolates sub-range boxes
     /// across a whole observation, so a line joined with another window's text can place the secret's
-    /// start too far left: a row starting left of the secret's middle also continues it. "Directly" is
-    /// one text height, or 1.3 below a private key's header: a line of capitals reads as a low box. Geometry comes
+    /// start too far left: a row starting left of the secret's middle also continues it. Geometry comes
     /// from the secret, label and continuation text itself, never from text of another window joined into the line.
     static func contextualRedactions(_ input: [OCRLine], aspect: CGFloat) -> [CGRect] {
         var lines = input
         var hidden: [CGRect] = []
         var labels: [CGRect] = []
         var wrappedLabels: [(line: Int, box: CGRect)] = []
+        // Rescans can retain a slightly older window rectangle. Enforce a boundary
+        // only for disjoint panes so small movements don't break a real continuation.
+        func sharesPane(_ a: OCRLine, _ b: OCRLine) -> Bool {
+            guard let left = a.pane, let right = b.pane else { return true }
+            let overlap = left.intersection(right)
+            return !overlap.isNull && !overlap.isEmpty
+        }
         /// The nearest other line starting right of `anchor`'s middle on its row, within `reach`.
         func next(after anchor: CGRect, of index: Int, reach: CGFloat) -> Int? {
             lines.indices.filter { other in
                 let b = lines[other].box
-                return other != index && b.minX >= anchor.midX && b.minX - anchor.maxX <= reach && b.midY > anchor.minY && b.midY < anchor.maxY
+                return other != index && b.minX >= anchor.midX && b.minX - anchor.maxX <= reach
+                    && b.midY > anchor.minY && b.midY < anchor.maxY && sharesPane(lines[index], lines[other])
             }.min { lines[$0].box.minX < lines[$1].box.minX }
         }
         /// Hides `line`, continuing the row from `anchor`, with the gap between them: text OCR dropped
         /// there (a pointer over the secret splits its row) belongs to the same run.
         func hide(_ line: Int, after anchor: CGRect) {
-            let b = lines[line].box
+            var b = lines[line].box
+            if let edge = lines[line].columnEnd, edge > b.minX, edge < b.maxX { b.size.width = edge - b.minX }
             let run = b.minX > anchor.maxX ? CGRect(x: anchor.maxX, y: b.minY, width: b.maxX - anchor.maxX, height: b.height) : b
             if !hidden.contains(run) { hidden.append(run) }
             lines[line].secret = lines[line].secret.map { $0.union(b) } ?? b
@@ -232,19 +372,46 @@ extension PrivacyScanner {
         /// Hides the lines continuing `line`'s row to the right, each within two text heights of the last.
         func extendRow(_ line: Int) {
             var current = line, seen: Set<Int> = [line]
-            while let right = next(after: lines[current].box, of: current, reach: 2 * lines[current].box.height * aspect),
-                  seen.insert(right).inserted {
+            while lines[current].columnEnd == nil, let right = next(after: lines[current].box, of: current, reach: 2 * lines[current].box.height * aspect),
+                  !lines[right].startsNewField, seen.insert(right).inserted {
+                if lines[right].isProse,
+                   lines[right].box.minX - lines[current].box.maxX > lines[current].box.height * aspect { break }
                 hide(right, after: lines[current].box); current = right
             }
+        }
+        for i in lines.indices where lines[i].codeLabel {
+            let name = lines[i].box
+            if let j = next(after: name, of: i, reach: 16 * name.height * aspect), lines[j].codeValue {
+                hidden.append(lines[j].box)
+            }
+        }
+        // A table can have larger gutters. Require three independently
+        // recognized name/value pairs with aligned value starts in the same
+        // pane. A lone label must never reach across a wide gap.
+        var pairs: [Int: Int] = [:]
+        for i in lines.indices {
+            guard let l = lines[i].labelBox, !lines[i].prompt,
+                  let j = next(after: l, of: i, reach: 12 * l.height * aspect),
+                  lines[j].rawStartCouldContinue == true, !lines[j].startsNewField,
+                  lines[j].labelBox == nil, lines[j].box.width >= 4 * l.height * aspect else { continue }
+            pairs[i] = j
         }
         for index in lines.indices {
             guard let l = lines[index].labelBox else { continue }
             if let value = next(after: l, of: index, reach: 4 * l.height * aspect) {
+                if lines[value].startsNewField && lines[index].prompt { continue }
                 hide(value, after: l); extendRow(value)
-                labels.append(l)
-            } else {
+                if !lines[index].readableLabel { labels.append(l) }
+            } else if let value = pairs[index], pairs.count >= 3,
+                      Set(pairs.values.filter({ other in
+                          sharesPane(lines[value], lines[other]) &&
+                          abs(lines[value].box.minX - lines[other].box.minX) <= l.height * aspect
+                      })).count >= 3 {
+                hide(value, after: lines[value].box)
+                extendRow(value)
+            } else if !lines[index].prompt {
                 lines[index].secret = lines[index].secret.map { $0.union(l) } ?? l
-                wrappedLabels.append((index, l))
+                if !lines[index].readableLabel { wrappedLabels.append((index, l)) }
             }
         }
         for index in lines.indices where lines[index].endsInCredential { extendRow(index) }
@@ -254,13 +421,14 @@ extension PrivacyScanner {
             guard let l = lines[index].secret else { continue }
             let unit = l.height * aspect
             let rowStart = lines.compactMap { other -> CGFloat? in
-                guard let label = other.labelBox, label.midY > l.minY, label.midY < l.maxY,
+                guard let label = other.labelBox, sharesPane(lines[index], other), label.midY > l.minY, label.midY < l.maxY,
                       label.maxX <= l.minX + unit, l.minX - label.maxX <= 4 * unit else { return nil }
                 return label.minX
             }.min().map { min($0, l.minX) } ?? l.minX
             let candidates = lines.indices.flatMap { below in
                 lines[below].continuations.filter { b in
-                    b.maxY <= l.midY && l.minY - b.maxY < (lines[index].opensPrivateKey ? 1.3 : 1) * l.height && b.minX <= max(rowStart + 1.5 * unit, l.midX) && b.maxX > rowStart
+                    b.maxY <= l.midY && l.minY - b.maxY < l.height && b.minX <= max(rowStart + 1.5 * unit, l.midX)
+                        && b.maxX > rowStart && !lines[below].startsNewField && sharesPane(lines[index], lines[below])
                 }.map { (line: below, box: $0) }
             }
             guard let nearest = candidates.max(by: { $0.box.maxY < $1.box.maxY }) else { continue }
@@ -296,10 +464,13 @@ extension PrivacyScanner {
     /// Predict at most one unread row from an established grid. Raw non-continuation always wins.
     static func wrapTails(_ records: [OCRRecord], aspect: CGFloat) -> [(rect: CGRect, parent: CGRect)] {
         let lines = records.map(\.line)
-        let positives = records.flatMap(\.matches) + contextualRedactions(lines, aspect: aspect)
+        return wrapTails(lines, context: contextualRedactions(lines, aspect: aspect))
+    }
+
+    private static func wrapTails(_ lines: [OCRLine], context: [CGRect]) -> [(rect: CGRect, parent: CGRect)] {
         var result: [(rect: CGRect, parent: CGRect)] = []
         for line in lines {
-            guard line.endsInCredential || positives.contains(where: { $0.intersects(line.box) }),
+            guard line.endsInCredential || context.contains(where: { $0.intersects(line.box) }),
                   let pane = line.pane else { continue }
             let same = lines.filter { $0.pane == pane }
             let advances = same.compactMap(\.advance).sorted()

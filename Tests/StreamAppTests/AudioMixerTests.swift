@@ -186,8 +186,61 @@ struct AudioMixerTests {
         #expect(abs(appGain(after: 47_990, speaking: false) - recovered) < 0.02)
     }
 
-    private func sample(interleaved: Bool, left: Float, right: Float, frames: Int = 960) throws -> CMSampleBuffer {
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
+    @Test func directStereoRequiresNativeDefaultLeftRight() throws {
+        for packed in [true, false] {
+            func eligible(_ tag: AudioChannelLayoutTag, _ type: AVAudioCommonFormat = .pcmFormatFloat32,
+                          _ selection: AudioChannelSelection = .deviceDefault) throws -> Bool {
+                let layout = try #require(AVAudioChannelLayout(layoutTag: tag))
+                let format = AVAudioFormat(commonFormat: type, sampleRate: 48_000, interleaved: packed, channelLayout: layout)
+                return PCMConverter.supportsDirectStereo(format, selection: selection)
+            }
+            #expect(try eligible(kAudioChannelLayoutTag_Stereo))
+            #expect(try !eligible(kAudioChannelLayoutTag_StereoHeadphones))
+            #expect(try !eligible(kAudioChannelLayoutTag_MatrixStereo))
+            #expect(try !eligible(kAudioChannelLayoutTag_DiscreteInOrder | 2))
+            #expect(try !eligible(kAudioChannelLayoutTag_Mono))
+            #expect(try !eligible(kAudioChannelLayoutTag_Stereo, .pcmFormatInt16))
+            #expect(try !eligible(kAudioChannelLayoutTag_Stereo, .pcmFormatFloat32, .stereo(1, 2)))
+        }
+    }
+
+    @Test func converterSwitchesRoutingAndStorageAcrossDeviceResets() throws {
+        let converter = PCMConverter()
+        func read(_ sample: CMSampleBuffer, selection: AudioChannelSelection = .deviceDefault,
+                  using source: PCMConverter) throws -> [Float] {
+            var result = [Float]()
+            try source.convert(sample, selection: selection) { pointer, count in
+                result.append(contentsOf: UnsafeBufferPointer(start: pointer, count: count * 2))
+            }
+            return result
+        }
+
+        for packed in [true, false, true] {
+            let full = try sample(interleaved: packed, left: 0.25, right: -0.5, frames: 1024)
+            let saved = try read(full, using: converter)
+            for frames in [479, 1, 513] {
+                let tail = try sample(interleaved: packed, left: -0.125, right: 0.75, frames: frames)
+                let values = try read(tail, using: converter)
+                #expect(values == Array(repeating: [-0.125, 0.75] as [Float], count: frames).flatMap { $0 })
+            }
+            converter.reset()
+            let mapped = try read(full, selection: .mono(2), using: converter)
+            #expect(mapped == Array(repeating: -0.5, count: 2048))
+            #expect(try read(full, using: converter) == saved)
+            #expect(saved == Array(repeating: [0.25, -0.5] as [Float], count: 1024).flatMap { $0 })
+
+            let other = try sample(interleaved: packed, left: 0.5, right: -0.25, frames: 441, rate: 44_100)
+            let initial = try read(other, using: PCMConverter())
+            #expect(initial.count > 882)
+            #expect(try read(other, using: converter) == initial)
+            _ = try read(other, using: converter)
+            converter.reset()
+            #expect(try read(other, using: converter) == initial)
+        }
+    }
+
+    private func sample(interleaved: Bool, left: Float, right: Float, frames: Int = 960, rate: Int32 = 48_000) throws -> CMSampleBuffer {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(rate), channels: 2, interleaved: interleaved)!
         let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
         pcm.frameLength = AVAudioFrameCount(frames)
         let buffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
@@ -198,7 +251,7 @@ struct AudioMixerTests {
             buffers[0].mData!.assumingMemoryBound(to: Float.self).initialize(repeating: left, count: frames)
             buffers[1].mData!.assumingMemoryBound(to: Float.self).initialize(repeating: right, count: frames)
         }
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000), presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: rate), presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var result: CMSampleBuffer?
         let created = CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
                                           formatDescription: format.formatDescription, sampleCount: frames,

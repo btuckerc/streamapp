@@ -453,7 +453,7 @@ final class FrameRenderer: @unchecked Sendable {
     var privacyStatus: String? {
         guard presentationDelay > 0 else { return nil }
         statusLock.lock(); defer { statusLock.unlock() }
-        return coveringChanges ? "Privacy shield: unresolved text placement" : "Privacy shield active · 0.5 s delay"
+        return coveringChanges ? "Privacy shield: unresolved text placement" : "Privacy shield active · \(PrivacyTimeline.delayLabel) delay"
     }
     func finish(clearingPreview: Bool = true, onStopped: @escaping @Sendable (Int64) -> Void = { _ in }) async throws -> Int64 {
         let stoppedAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
@@ -883,22 +883,22 @@ final class FrameRenderer: @unchecked Sendable {
         }
         return output.cropped(to: bounds)
     }
-    /// Guard tiles (top-left pixels on `changedTiles`' 16-pixel grid) as one mask at tile resolution,
+    /// Use a 4 px grid to preserve the exact guard margin around text-sized 16 px tile runs,
     /// scaled up without interpolation: a constant graph however fragmented the changes, where one node
     /// per rectangle once made composition take ~70 ms at 100+ rectangles.
     static func guardMask(_ tiles: [CGRect], extent: CGRect) -> CIImage {
-        let columns = Int((extent.width / 16).rounded(.up)), rows = Int((extent.height / 16).rounded(.up))
+        let columns = Int((extent.width / 4).rounded(.up)), rows = Int((extent.height / 4).rounded(.up))
         var bytes = [UInt8](repeating: 0, count: columns * rows)
         for t in tiles {
-            let top = max(0, Int(t.minY) / 16), bottom = min(rows, Int((t.maxY / 16).rounded(.up)))
-            let left = max(0, Int(t.minX) / 16), right = min(columns, Int((t.maxX / 16).rounded(.up)))
+            let top = max(0, Int(t.minY) / 4), bottom = min(rows, Int((t.maxY / 4).rounded(.up)))
+            let left = max(0, Int(t.minX) / 4), right = min(columns, Int((t.maxX / 4).rounded(.up)))
             guard top < bottom, left < right else { continue }
             for row in top..<bottom { for column in left..<right { bytes[row * columns + column] = 255 } }
         }
         // Bitmap rows run top-down; Core Image's y runs up from the extent's bottom.
         return CIImage(bitmapData: Data(bytes), bytesPerRow: columns, size: CGSize(width: columns, height: rows), format: .L8, colorSpace: nil)
             .samplingNearest()
-            .transformed(by: CGAffineTransform(a: 16, b: 0, c: 0, d: 16, tx: extent.minX, ty: extent.maxY - CGFloat(rows * 16)))
+            .transformed(by: CGAffineTransform(a: 4, b: 0, c: 0, d: 4, tx: extent.minX, ty: extent.maxY - CGFloat(rows * 4)))
     }
     /// Solid censor colour wherever `mask` is set; the source elsewhere.
     static func guarded(_ source: CIImage, mask: CIImage, configuration c: StudioConfiguration) -> CIImage {

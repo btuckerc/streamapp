@@ -4,7 +4,8 @@
 A job never holds a key, only what kind of key goes where and a seed; the film `secrets_screen` makes the letters up.
 In the text below `<<openai>>` is a secret of that kind and `<<~uuid>>` a harmless lookalike. The name and quotes
 beside a secret count as neither: hiding them is fine, and so is not hiding them.
-`UNSEEN` cases are for the final score only. Do not look at them while changing the shield.
+`UNSEEN` cases are for the final score only. Do not look at them while changing the shield. Once scored they are seen:
+move them to `SECOND` and write new ones.
 """
 
 import json
@@ -43,6 +44,8 @@ KINDS = {
     "hexkey": [part(set="hex", n=32)],
     "password": [part(set="password", n=20)],
     "token40": [part(set="base64url", n=40)],
+    "recovery": [part(set="upper", n=4), part("-"), part(set="upper", n=4), part("-"), part(set="upper", n=4)],
+    "webhook": [part("whsec_"), part(set="base64", n=32)],
     "pem": [part(set="base64", n=70)],
     "pem-end": [part(set="base64", n=46), part("==")],
     # Harmless.
@@ -374,8 +377,8 @@ def opened():
     yield case("monitor-wide", 40, [terminal(1, ENV, DARK, x=90, y=80, w=1000, size=12), terminal(2, "\n".join(LOG * 4), LIGHT, x=1130, y=120, w=720, font=PLEX, size=12)], "a 1920x1080 monitor, 12 pt", size=(1920, 1080), bar=False)
 
 
-def unseen():
-    """Written before the shield was changed and scored only at the end."""
+def second():
+    """Unseen in the first round of changes, seen since."""
     yield case("u-term-space", 101, [terminal(1, "$ env | grep TOKEN\nGITLAB_TOKEN=<<gitlab>>\nNPM_TOKEN=<<npm>>\nHF_TOKEN=<<hf>>\nPATH=/usr/local/bin:/usr/bin:/bin\nLANG=en_GB.UTF-8\n$ make deploy\nuploading 14 files\ndone in 8.1 s", PAPER, font=SPACE, size=14)], "terminal, cream, Space Mono 14 pt")
     config = '{\n  "name": "demo",\n  "region": "eu-west-1",\n  "providers": {\n    "sendgrid": { "apiKey": "<<sendgrid>>" },\n    "discord": { "token": "<<discord>>" },\n    "google": { "key": "<<google>>" }\n  },\n  "retries": 3,\n  "cache": true\n}\n' + "\n".join(f"// note {i}: nothing to see on this line" for i in range(60))
     yield case("u-editor-json", 102, [editor(1, config, NIGHT, font=DM, size=14, moves=[move(0), move(24), move(110, scroll=640)])], "JSON settings in DM Mono, scrolled 7 pixels a frame")
@@ -398,7 +401,43 @@ def unseen():
     yield case("u-popover", 112, [pop, browser(2, [block(60, 110, "Developer settings", LIGHT, BOLD, 24), block(60, 170, "Personal access tokens work like passwords.\nGive each one a name and an end date.", LIGHT, UI, 14)], LIGHT, "git.example.com/settings/tokens")], "a new token shown in a pop-over that fades in")
 
 
-OPEN, UNSEEN = dict(opened()), dict(unseen())
+def pairs(rows, t, x=80, y=150, gap=360, step=46, size=13.5):
+    """A settings page: names in one column, values in the next."""
+    return [b for i, (name, value) in enumerate(rows) for b in (block(x, y + i * step, name, t, UI, size), block(x + gap, y + i * step, value, t, PLEX, size))]
+
+
+USAGE = """
+2026-12-27 10:22:31 request started model=fast max_tokens: 4096
+2026-12-27 10:22:33 input_tokens=18233 output_tokens=911 total_tokens=19144
+2026-12-27 10:22:33 token_count: 19144 token_limit: 200000
+2026-12-27 10:22:34 cache hit sha256:<<~sha256>>
+2026-12-27 10:22:36 tokenizer: loaded in 41 ms
+2026-12-27 10:22:37 trace <<~uuid>> closed
+""".strip("\n")
+
+
+def unseen():
+    """Written before the second round of changes, against the shield of 27 December, and scored only at its end."""
+    yield case("v-usage-log", 201, [terminal(1, USAGE + "\n" + USAGE + "\n$ echo $ANTHROPIC_API_KEY\n<<anthropic>>\n" + USAGE, DARK, font=PLEX, w=1300)], "token counters, digests and dated log lines around one bare key")
+    compose = "services:\n  web:\n    image: app/web@sha256:<<~sha256>>\n    environment:\n      PORT: 8080\n      SESSION_SECRET: <<token40>>\n      REDIS_URL: redis://cache:6379/0\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_USER: app\n      POSTGRES_PASSWORD: <<password>>\n    volumes:\n      - data:/var/lib/postgresql/data\nvolumes:\n  data: {}"
+    yield case("v-compose", 202, [editor(1, compose, SOLAR, font=JET, size=14, colours=False)], "a compose file with an image digest, a session secret and a database password")
+    yield case("v-wifi", 203, [window(1, 420, 200, 800, 460, LIGHT, "Network", blocks=pairs([("Network name", "Upstairs"), ("Security", "WPA3 Personal"), ("Password", "<<password>>"), ("Signal", "62 percent"), ("Channel", "44, 5 GHz")], LIGHT, gap=240))], "a network panel, password beside its name")
+    cloud = [block(80, 100, "Access key created", NIGHT, BOLD, 22)] + pairs([("Access key ID", "<<aws-id>>"), ("Secret access key", "<<aws>>"), ("Created", "2026-12-27 10:22:33"), ("Last used", "Never"), ("Request ID", "<<~uuid>>")], NIGHT, y=170)
+    yield case("v-cloud-key", 204, [browser(1, cloud, NIGHT, "console.example.com/iam/keys", moves=[move(0), move(20), move(70, x=40, y=120, ease="smooth")])], "a cloud console's new key in two columns, the window then moved")
+    feed = "\n".join(f"2026-12-27 11:{i // 60:02}:{i % 60:02} " + (["GITLAB_TOKEN=<<gitlab>>", "stream key live: <<twitch>>", "registry npm token <<npm>>"][i // 11 % 3] if i % 11 == 10 else ["built layer in 212 ms", "sha256:<<~sha256>> pushed", "retry 2 of 5", "completion_tokens=88 prompt_tokens=1204"][i % 4]) for i in range(70))
+    yield case("v-build-feed", 205, [terminal(1, feed, PAPER, font=SPACE, size=12, moves=[move(0, scroll=600), move(119, scroll=0)])], "a dated build log scrolled back, three kinds of token in it")
+    yield case("v-chat-pem", 206, [chat(1, [(0, "Can you send me the deploy key?", 0), (1, "-----BEGIN RSA PRIVATE KEY-----\n" + "<<token40>>\n" * 4 + "-----END RSA PRIVATE KEY-----", 24), (0, "Thanks, delete that message now.", 70)], LIGHT, font=PLEX, size=13)], "a private key pasted in a chat")
+    talk = dict(PAPER, fg="#3b3a36")
+    yield case("v-slide-zoom", 207, [window(1, 0, 0, W, H, talk, bar=0, blocks=[block(140, 280, "Maps in five lines", talk, BOLD, 48), block(140, 420, 'const maps = new Maps({\n  key: "<<google>>",\n  zoom: 12,\n})', talk, DM, 22)], moves=[move(0), move(30), move(80, zoom=1.5, ease="smooth")])], "a slide with a key in code, zoomed", bar=False)
+    codes = [block(60, 60, "Save your recovery codes", LIGHT, BOLD, 18), block(60, 104, "% Each one works once. Order 2026-12-27, sheet 3 of 5.", LIGHT, UI, 13)] + [block(60 + 300 * (i % 2), 150 + 44 * (i // 2), "Recovery code: <<recovery>>", LIGHT, PLEX, 13) for i in range(6)]
+    yield case("v-recovery", 208, [window(1, 460, 260, 720, 400, LIGHT, bar=0, blocks=codes, moves=[move(0, alpha=0), move(18, alpha=0), move(26, ease="smooth")]), browser(2, [block(60, 110, "Two-step sign-in", LIGHT, BOLD, 24)], LIGHT, "account.example.com/security")], "recovery codes on a sheet that fades in")
+    hook = pairs([("Endpoint", "https://example.com/hooks/orders"), ("Signing secret", "<<webhook>>"), ("API version", "2026-11-30"), ("Deliveries", "41,204"), ("Last body digest", "sha1 <<~sha1>>")], DARK)
+    yield case("v-webhook", 209, [browser(1, hook, DARK, "dashboard.example.com/webhooks/1", x=60, w=1300)], "a webhook page in two columns with digests and dates")
+    yield case("v-glass-drag", 210, [terminal(1, "$ stripe config --list\nsk_test_key: <<stripe-test>>\nmode: test\ntoken_type: bearer\n$ slack login --token <<slack>>\nok, 14 channels\n$ date\nSun 27 Dec 2026 14:06:41", DARK | dict(fill="#10131ac0", bar="#2a2d35e0"), size=14, solid=0.75, moves=[move(0), move(20), move(50, x=300, y=240, ease="smooth"), move(95, x=300, y=240)])], "a see-through terminal dragged over a wallpaper", wallpaper="wallpaper.png")
+
+
+FIRST, SECOND, UNSEEN = dict(opened()), dict(second()), dict(unseen())
+OPEN = FIRST | SECOND
 CASES = OPEN | UNSEEN
 # The video: the part of each screen to show (left, top), and what is seen.
 CLIP = {

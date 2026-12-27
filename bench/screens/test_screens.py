@@ -90,13 +90,13 @@ class Report(unittest.TestCase):
             for kind in ("", "-off"):
                 Image.new("RGB", (1662, 1080)).save(t / f"chat-url{kind}.png")
             totals = report.write(t, t / "out", ["chat-url", "u-popover"], {})
-            self.assertEqual((totals["open"]["leaking"], totals["unseen"]["leaking"]), (1, 0))
+            self.assertEqual((totals["first"]["leaking"], totals["second"]["leaking"]), (1, 0))
             page = (t / "out/index.html").read_text()
             self.assertIn("never, 1 of 1", page)
             self.assertIn("a &lt;b&gt; c", page)
             self.assertTrue((t / "out/leak-chat-url.jpg").exists())
             again = report.write(t, t / "again", ["chat-url"], {}, t / "out/results.json")
-            self.assertEqual(again["unseen"]["cases"], 0)
+            self.assertEqual(again["second"]["cases"], 0)
             with self.assertRaisesRegex(SystemExit, "no result for term-dark"):
                 report.write(t, t / "out", ["term-dark"], {})
 

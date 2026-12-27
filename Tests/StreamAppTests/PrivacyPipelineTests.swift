@@ -75,6 +75,8 @@ struct PrivacyPipelineTests {
             }
         }
         #expect(tiles.count > 140)
+        // A padded text run must not silently grow to the neighboring 16px tile.
+        tiles.append(CGRect(x: 12, y: 28, width: 88, height: 24))
         let context = CIContext(options: [.workingColorSpace: NSNull()])
         let noise = try #require(CIFilter(name: "CIRandomGenerator")?.outputImage).cropped(to: bounds)
         func pixels(_ image: CIImage) -> [UInt8] {

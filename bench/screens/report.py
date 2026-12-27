@@ -8,6 +8,8 @@ from PIL import Image, ImageDraw
 import cases
 
 WHY = {"reading": "never read as text", "pattern": "read, not recognised as a secret", "tracking": "recognised, cover elsewhere", "timing": "on screen between two looks"}
+SETS = {"first": cases.FIRST, "second": cases.SECOND, "unseen": cases.UNSEEN}
+TITLES = {"first": "Screens of the first round", "second": "Screens of the first round, unseen then", "unseen": "Screens unseen until the end"}
 SHOWN = 12  # Worst leaks with pictures.
 
 STYLE = """
@@ -42,7 +44,7 @@ def rows_of(results, proofs):
     for r in results:
         never = [s for s in r["secrets"] if s["leakFrames"] and s.get("toCover") is None]
         out.append({
-            "case": r["name"], "about": cases.CASES[r["name"]]["about"], "unseen": r["name"] in cases.UNSEEN,
+            "case": r["name"], "about": cases.CASES[r["name"]]["about"], "set": next(k for k, have in SETS.items() if r["name"] in have),
             "frames": r["frames"], "shield_off_leak_frames": r["offFrames"],
             "leak_frames": r["readableFrames"], "leak_letters": r["readableLetters"], "letters": r["letters"],
             "leak_frames_any_trace": r["leakFrames"], "leak_letters_any_trace": r["leakLetters"],
@@ -121,18 +123,17 @@ def write(source, out, names, proofs, before=None):
     rows = rows_of(results, proofs)
     old = {r["case"]: r for r in json.loads(before.read_text())["cases"]} if before else {}
     out.mkdir(parents=True, exist_ok=True)
-    opened, unseen = [r for r in rows if not r["unseen"]], [r for r in rows if r["unseen"]]
-    totals = {"open": total(opened), "unseen": total(unseen)}
+    groups = {k: [r for r in rows if r["set"] == k] for k in SETS}
+    totals = {k: total(g) for k, g in groups.items()}
     details = {r["name"]: r["secrets"] for r in results}
     (out / "results.json").write_text(json.dumps({"totals": totals, "cases": rows, "secrets": details}, indent=1))
     parts = ["<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Privacy shield on fake screens</title><style>", STYLE,
              "</style><h1>Privacy shield on fake screens</h1><p class=soft>Every key is made up. A letter counts as leaked in a frame when less than 90% of it is covered while it is at least 30% opaque and half in view. "
              "Each screen runs 96 frames at 30 fps. With the shield off, every screen leaks.</p>",
-             summary("Screens used while changing the shield", totals["open"]), summary("Screens kept unseen until the end", totals["unseen"])]
-    if opened:
-        parts += ["<h2>Screens used while changing the shield</h2>", table(opened, old)]
-    if unseen:
-        parts += ["<h2>Screens kept unseen until the end</h2>", table(unseen, old)]
+             *(summary(TITLES[k], t) for k, t in totals.items())]
+    for k, group in groups.items():
+        if group:
+            parts += [f"<h2>{TITLES[k]}</h2>", table(group, old)]
     leaks = sorted((r for r in results if r["clear"]), key=lambda r: -r["readableLetters"])[:SHOWN]
     if leaks:
         parts.append("<h2>Worst leaks</h2><p class=soft>Left without the shield, right as streamed. Letters in the clear are underlined in red.</p>")

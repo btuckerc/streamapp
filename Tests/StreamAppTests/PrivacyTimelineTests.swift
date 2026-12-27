@@ -76,11 +76,11 @@ struct PrivacyTimelineTests {
         let changed = try buffer(); change(changed, plane: 0, x: 40, y: 40)
         let later = try frame(2, 0.3, buffer: changed)
         // Within the deadline a benign change stays visible: the next scan is about to read it.
-        let healthy = timeline.preview(frame: later, now: 0.45)
+        let healthy = timeline.preview(frame: later, now: PrivacyTimeline.delay - 0.01)
         #expect(healthy.guards.isEmpty && healthy.uncertainRows.isEmpty)
         #expect(covers(healthy.boxes, secret.offsetBy(dx: 0, dy: 8)))
         // The same frame and evidence once scans have failed past the deadline: the change is guarded.
-        let stale = timeline.preview(frame: later, now: 0.55)
+        let stale = timeline.preview(frame: later, now: PrivacyTimeline.delay + 0.01)
         #expect(stale.guards == [CGRect(x: 32, y: 32, width: 16, height: 16)])
         #expect(covers(stale.boxes, secret.offsetBy(dx: 0, dy: 8)))
         // A scanned frame was read however old it is, and a successful scan ends the guard.

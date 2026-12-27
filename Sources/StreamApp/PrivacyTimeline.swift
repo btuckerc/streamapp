@@ -134,14 +134,17 @@ struct ScanResult: Sendable {
 
 /// History and OCR evidence have one owner. Pixel comparison runs after releasing this lock.
 final class PrivacyTimeline: @unchecked Sendable {
-    static let delay: TimeInterval = 0.5
+    // 18 complete 20 ms stereo blocks. A 250 ms scan interval leaves 110 ms for
+    // OCR and scheduling. A missed deadline invokes changed-pixel guards.
+    static let delay: TimeInterval = 0.36
+    static let delayLabel = "\(Int((delay * 1000).rounded())) ms"
     /// Delayed history at 30 fps, plus scanned frames spanning the delay and one predecessor, plus
     /// neighbors and in-flight work. Pools allocate on demand.
     static let poolCapacity = Int(ceil(delay * 30)) + Int(ceil(delay / PrivacyScanner.interval)) + 6
     struct Plan: Equatable, Sendable {
         var boxes: [CGRect] = []
         var uncertainRows: [CGRect] = []
-        /// Solid changed-tile runs (top-left pixels) over pixels no scan read: see `unreadReference`.
+        /// Solid changed-tile runs (top-left pixels) over unread changes and between-scan transients.
         var guards: [CGRect] = []
         var degraded = false
         var waiting = false
@@ -244,7 +247,28 @@ final class PrivacyTimeline: @unchecked Sendable {
         var result = Plan(degraded: s2 == nil && s1?.sequence != f.sequence)
         if let reference = unreadReference(for: f, s1: s1, s2: s2, successorDue: successorDue) {
             result.degraded = true
-            result.guards = stacked(changedTiles(f.buffer, reference.buffer, in: f.geometry.bounds))
+            var runs = changedTiles(f.buffer, reference.frame.buffer, in: f.geometry.bounds)
+            // A late successor must not black out a scrolling page whose rows were read.
+            // Never discount changes when a sensitive window vanished or a scan failed.
+            if s2 == nil, !gone(reference, from: f.windows), f.captured - reference.captured <= maxScanGap,
+               runs.contains(where: { $0.width >= transientWidth }) {
+                runs = excludingScrolledPixels(runs, in: f, reference: reference)
+            }
+            result.guards = guardedRuns(runs, in: f, against: reference.frame)
+        } else if let s1, let s2, s1.sequence != f.sequence {
+            // A completed scan on each side is insufficient if text appeared and then disappeared
+            // between them. Compare the actual displayed pixels, independently of OCR success.
+            let bounds = f.geometry.bounds
+            let changes = changedTiles(f.buffer, s1.frame.buffer, in: bounds)
+            if changes.contains(where: { $0.width >= transientWidth }) {
+                let persistent = tracker.changes(from: s1.frame, to: s2.frame)
+                var runs = transientRuns(changes, excluding: persistent)
+                for reference in [s1, s2] where !runs.isEmpty {
+                    runs = excludingScrolledPixels(runs, in: f, reference: reference)
+                }
+                result.guards = guardedRuns(runs, in: f, against: s1.frame)
+                result.degraded = !result.guards.isEmpty
+            }
         }
         for scan in bracket {
             var placements = scan.detections.map { tracker.place($0, from: scan, in: f, previous: previous, next: next) }
@@ -256,7 +280,14 @@ final class PrivacyTimeline: @unchecked Sendable {
                     scan.detections[j].owner == owner ? placements[j].shift.map { Int($0) } : nil
                 }
                 guard let hint = Dictionary(shifts.map { ($0, 1) }, uniquingKeysWith: +).max(by: { $0.value < $1.value })?.key else { continue }
-                placements[i] = tracker.place(scan.detections[i], from: scan, in: f, previous: previous, next: next, hint: hint)
+                let detection = scan.detections[i]
+                placements[i] = tracker.place(detection, from: scan, in: f, previous: previous, next: next, hint: hint)
+                // At a clip edge the last few pixels of a row cannot pass a full patch check.
+                // Keep the fallback and cover its projected location using a confirmed sibling.
+                if placements[i].unresolved, hint != 0, let window = f.windows?.frame(of: owner) {
+                    let projected = detection.local.offsetBy(dx: window.minX, dy: window.minY + CGFloat(hint))
+                    placements[i].rects += PrivacyMotionTracker.visible(projected.insetBy(dx: -2, dy: -4), owner: owner, frame: f)
+                }
             }
             // A repeated secret's patch also matches its other occurrence: two separate detections found on
             // one spot leave the one that moved further unresolved, so the hidden copy is not mislaid.
@@ -274,7 +305,11 @@ final class PrivacyTimeline: @unchecked Sendable {
                 if placement.unresolved {
                     result.degraded = true
                     // Carry is not a new observation authorizing unlimited speculative backfill.
-                    if !d.carried || f.sequence >= d.observedSequence { result.uncertainRows += placement.rects }
+                    if let row = editingRow(d, placement: placement, in: f, first: s1, last: s2) {
+                        result.uncertainRows.append(row)
+                    } else if !d.carried || f.sequence >= d.observedSequence {
+                        result.uncertainRows += placement.rects
+                    }
                 } else if d.uncertain { result.uncertainRows += placement.rects }
                 else { result.boxes += placement.rects }
             }
@@ -283,18 +318,159 @@ final class PrivacyTimeline: @unchecked Sendable {
         result.uncertainRows = exactUnion(result.uncertainRows)
         return result
     }
+    /// Typing changes a patch's suffix. A stationary prefix in both positive scans and the
+    /// displayed frame can pin the row without hiding the lines above and below. Retain the
+    /// wider vertical fallback if either margin changed (including newly wrapped text).
+    private static func editingRow(_ d: Detection, placement: PrivacyMotionTracker.Placement, in frame: ScreenFrame,
+                                   first: ScanResult?, last: ScanResult?) -> CGRect? {
+        guard !d.uncertain, !d.carried, let first, let last, placement.rects.count == 1,
+              let fallback = placement.rects.first, fallback.contains(d.absolute),
+              last.captured - first.captured <= maxScanGap else { return nil }
+        let other = d.observedSequence == first.sequence ? last : first
+        let a = d.absolute
+        guard let match = other.detections.first(where: {
+            !$0.carried && !$0.uncertain && $0.owner == d.owner && abs($0.absolute.minX - a.minX) <= 2 &&
+                abs($0.absolute.midY - a.midY) <= 2 && abs($0.absolute.width - a.width) >= 4
+        }) else { return nil }
+        let row = a.union(match.absolute).insetBy(dx: -2, dy: -2).intersection(frame.geometry.bounds)
+        let common = a.intersection(match.absolute)
+        let prefix = common.insetBy(dx: common.height / 2, dy: 0)
+        guard common.width >= 3 * common.height, let patch = d.patch, patch.bounds == a else { return nil }
+        // Require contrast in the prefix itself, not just in the edited suffix.
+        let left = Int(prefix.minX - a.minX), right = Int(prefix.maxX - a.minX)
+        var edges = 0
+        for i in stride(from: 0, to: patch.offsets.count, by: 2) {
+            let x = patch.offsets[i] - patch.rows[i] * patch.sourceStride
+            if x >= left && x + 1 < right { edges += 1 }
+            if edges >= 8 { break }
+        }
+        guard edges >= 8 else { return nil }
+        func unchanged(_ rect: CGRect) -> Bool {
+            rect.isEmpty || (changedTiles(first.frame.buffer, frame.buffer, in: rect).isEmpty &&
+                changedTiles(last.frame.buffer, frame.buffer, in: rect).isEmpty)
+        }
+        guard unchanged(prefix), PrivacyMotionTracker.subtract(fallback, row).allSatisfy(unchanged) else { return nil }
+        return row
+    }
+
+    // Three neighboring 16px tiles distinguish a text-sized run from a caret or a small
+    // pointer straddling a tile boundary. Shorter transients can still escape this filter.
+    private static let transientWidth: CGFloat = 3 * 16
+
+    /// Both inputs are row-major, disjoint runs on the same tile grid. Subtract tiles that
+    /// changed between the scans so normal typing, drags and scrolls needn't be blacked out.
+    static func transientRuns(_ changes: [CGRect], excluding persistent: [CGRect]) -> [CGRect] {
+        var result: [CGRect] = [], index = 0
+        for run in changes where run.width >= transientWidth {
+            var x = run.minX
+            for i in index..<persistent.count {
+                let other = persistent[i]
+                if other.minY > run.minY || (other.minY == run.minY && other.minX >= run.maxX) { break }
+                if other.minY == run.minY {
+                    if other.minX - x >= transientWidth {
+                        result.append(CGRect(x: x, y: run.minY, width: other.minX - x, height: run.height))
+                    }
+                    x = max(x, other.maxX)
+                    if x >= run.maxX { break }
+                }
+                index = i + 1
+            }
+            if run.maxX - x >= transientWidth {
+                result.append(CGRect(x: x, y: run.minY, width: run.maxX - x, height: run.height))
+            }
+        }
+        return result
+    }
+
+    /// Scrolling a list by one row can put the same text back in exactly the same
+    /// tiles. Skip a transient run only if the pixels were read at another height,
+    /// outside any detected secret. A fixed search budget bounds work on noisy frames.
+    private static func excludingScrolledPixels(_ runs: [CGRect], in frame: ScreenFrame, reference: ScanResult) -> [CGRect] {
+        let a = frame.buffer, b = reference.frame.buffer
+        guard frame.geometry.size == reference.frame.geometry.size,
+              CVPixelBufferGetWidth(a) == CVPixelBufferGetWidth(b),
+              CVPixelBufferGetHeight(a) == CVPixelBufferGetHeight(b),
+              CVPixelBufferGetPixelFormatType(a) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferGetPixelFormatType(b) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferLockBaseAddress(a, .readOnly) == kCVReturnSuccess else { return runs }
+        defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return runs }
+        defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+        guard let ay = CVPixelBufferGetBaseAddressOfPlane(a, 0), let by = CVPixelBufferGetBaseAddressOfPlane(b, 0),
+              let ac = CVPixelBufferGetBaseAddressOfPlane(a, 1), let bc = CVPixelBufferGetBaseAddressOfPlane(b, 1) else { return runs }
+        let ah = CVPixelBufferGetHeight(a)
+        let sa = CVPixelBufferGetBytesPerRowOfPlane(a, 0), sb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+        let ca = CVPixelBufferGetBytesPerRowOfPlane(a, 1), cb = CVPixelBufferGetBytesPerRowOfPlane(b, 1)
+        var budget = 4096, last = 0
+        return runs.filter { run in
+            guard run.width >= transientWidth else { return true }
+            let x = Int(run.minX), y = Int(run.minY), width = Int(run.width), h = Int(run.height)
+            func matched(_ dy: Int, offset: Int = 0, count: Int? = nil) -> Bool {
+                let start = y + offset, end = start + (count ?? h)
+                guard dy != 0, start + dy >= 0, end + dy <= ah, budget > 0 else { return false }
+                budget -= 1
+                let mid = (start + end) / 2
+                guard memcmp(ay + mid * sa + x, by + (mid + dy) * sb + x, width) == 0 else { return false }
+                for j in start..<end where j != mid {
+                    if memcmp(ay + j * sa + x, by + (j + dy) * sb + x, width) != 0 { return false }
+                }
+                // Odd vertical shifts have different chroma phase. Verify both rows.
+                for j in start..<end {
+                    if memcmp(ac + (j / 2) * ca + x, bc + ((j + dy) / 2) * cb + x, width) != 0 { return false }
+                }
+                let sample = run.offsetBy(dx: 0, dy: CGFloat(dy))
+                return !reference.detections.contains { $0.absolute.intersects(sample) }
+            }
+            if matched(last) { return false }
+            // Fractional line spacing can rasterize adjacent baselines a pixel apart in
+            // their motion. Only split near an established shift, requiring exact matches
+            // for both halves and no positive anywhere in either source footprint.
+            if abs(last) > 1, h == 16 {
+                for dy in [last - 1, last + 1] {
+                    if matched(dy) { last = dy; return false }
+                    if matched(last, count: 8) && matched(dy, offset: 8, count: 8) { return false }
+                    if matched(dy, count: 8) && matched(last, offset: 8, count: 8) { return false }
+                }
+            }
+            for d in 1...64 {
+                if budget <= 0 { break }
+                if matched(d) { last = d; return false }
+                if matched(-d) { last = -d; return false }
+            }
+            return true
+        }
+    }
+
+    /// Trim coarse tile boundaries to the changed ink on the renderer's four-pixel grid.
+    /// Include both planes, then keep one cell of margin for the glyph and filtering footprint.
+    /// Budget the refinement so large animations retain the conservative tile fallback.
+    private static func guardedRuns(_ runs: [CGRect], in frame: ScreenFrame, against reference: ScreenFrame) -> [CGRect] {
+        var budget: CGFloat = 256 * 1024
+        return stacked(runs).map { run in
+            guard run.width >= transientWidth else { return run }
+            var ink = run
+            let cost = max(4096, run.width * run.height)
+            if cost <= budget {
+                budget -= cost
+                let cells = changedTiles(frame.buffer, reference.buffer, in: run, fine: true)
+                if !cells.isEmpty { ink = cells.reduce(CGRect.null) { $0.union($1) } }
+            }
+            return ink.insetBy(dx: -4, dy: -4).intersection(frame.geometry.bounds)
+        }
+    }
+
     /// The scanned frame whose differences from `f` no scan read, when evidence around `f` is missing:
     /// the later scan when the bracket is wider than normal spacing (failed or overrunning scans) or has
     /// no earlier scan; the earlier scan when no later one completed in time, or when a window it found a
     /// detection in has left `f`'s list or the later scan's (it may have moved and closed between window
     /// snapshots, leaving its last pixels anywhere). Pixels equal to a scanned frame were read; a scanned
     /// frame itself needs none. Normal operation (scans every interval, windows listed) has none.
-    static func unreadReference(for f: ScreenFrame, s1: ScanResult?, s2: ScanResult?, successorDue: Bool) -> ScreenFrame? {
+    static func unreadReference(for f: ScreenFrame, s1: ScanResult?, s2: ScanResult?, successorDue: Bool) -> ScanResult? {
         if s1?.sequence == f.sequence { return nil }
-        guard let s1 else { return s2?.frame }
-        guard let s2 else { return successorDue ? s1.frame : gone(s1, from: f.windows) ? s1.frame : nil }
-        if s2.captured - s1.captured > maxScanGap { return s2.frame }
-        return gone(s1, from: f.windows) || gone(s1, from: s2.frame.windows) ? s1.frame : nil
+        guard let s1 else { return s2 }
+        guard let s2 else { return successorDue ? s1 : gone(s1, from: f.windows) ? s1 : nil }
+        if s2.captured - s1.captured > maxScanGap { return s2 }
+        return gone(s1, from: f.windows) || gone(s1, from: s2.frame.windows) ? s1 : nil
     }
     /// Whether a window `scan` listed and found a detection in is missing from `windows` (a list that
     /// was read; an absent list proves nothing).
@@ -363,10 +539,11 @@ func sameLuma(_ a: CVPixelBuffer, _ rect: CGRect, _ b: CVPixelBuffer, at origin:
     return true
 }
 
-/// Exact 420f luma + interleaved chroma comparison, as runs of changed 16×16 tiles per tile row.
+/// Exact 420f luma + interleaved chroma comparison, as runs of changed 16×16 tiles (4×4 for fine edges).
 /// Rectangles are top-left pixels. Each pixel row is compared whole first; only a differing row is
 /// compared per tile, so an unchanged frame costs one `memcmp` per row.
-func changedTiles(_ a: CVPixelBuffer, _ b: CVPixelBuffer, in region: CGRect) -> [CGRect] {
+func changedTiles(_ a: CVPixelBuffer, _ b: CVPixelBuffer, in region: CGRect, fine: Bool = false) -> [CGRect] {
+    let side = fine ? 4 : 16
     let width = CVPixelBufferGetWidth(a), height = CVPixelBufferGetHeight(a)
     let bounds = CGRect(x: 0, y: 0, width: width, height: height)
     let region = region.intersection(bounds).integral
@@ -382,29 +559,40 @@ func changedTiles(_ a: CVPixelBuffer, _ b: CVPixelBuffer, in region: CGRect) -> 
           let ac = CVPixelBufferGetBaseAddressOfPlane(a, 1), let bc = CVPixelBufferGetBaseAddressOfPlane(b, 1) else { return [region] }
     let ays = CVPixelBufferGetBytesPerRowOfPlane(a, 0), bys = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
     let acs = CVPixelBufferGetBytesPerRowOfPlane(a, 1), bcs = CVPixelBufferGetBytesPerRowOfPlane(b, 1)
-    let x0 = Int(region.minX), x1 = Int(region.maxX), first = x0 / 16 * 16
+    let x0 = Int(region.minX), x1 = Int(region.maxX), first = x0 / side * side
     // Interleaved CbCr at half resolution: byte offset `x` covers luma column `x`.
     let cx0 = x0 / 2 * 2, cx1 = min(CVPixelBufferGetWidthOfPlane(a, 1) * 2, (x1 + 1) / 2 * 2)
-    var changed = [Bool](repeating: false, count: (x1 - first + 15) / 16)
+    var changed = [Bool](repeating: false, count: (x1 - first + side - 1) / side)
+    var remaining = changed.count
     /// Marks every tile in which the row segments `[from, to)` of `p` and `q` differ.
     func mark(_ p: UnsafeMutableRawPointer, _ q: UnsafeMutableRawPointer, from: Int, to: Int) {
-        guard from < to, memcmp(p + from, q + from, to - from) != 0 else { return }
+        guard remaining > 0, from < to, memcmp(p + from, q + from, to - from) != 0 else { return }
         for tile in changed.indices where !changed[tile] {
-            let start = max(from, first + tile * 16), end = min(to, first + tile * 16 + 16)
-            if start < end, memcmp(p + start, q + start, end - start) != 0 { changed[tile] = true }
+            let start = max(from, first + tile * side), end = min(to, first + tile * side + side)
+            guard start < end else { continue }
+            // Compare a full 16-byte tile in one unaligned SIMD load per plane.
+            // Leave partial columns on the bounded path, including odd crops.
+            let differs: Bool
+            if end - start == 16 {
+                let l = p.loadUnaligned(fromByteOffset: start, as: SIMD2<UInt64>.self)
+                let r = q.loadUnaligned(fromByteOffset: start, as: SIMD2<UInt64>.self)
+                differs = l != r
+            } else { differs = memcmp(p + start, q + start, end - start) != 0 }
+            if differs { changed[tile] = true; remaining -= 1 }
         }
     }
     var result: [CGRect] = []
-    for y in stride(from: Int(region.minY) / 16 * 16, to: Int(region.maxY), by: 16) {
-        let y0 = max(y, Int(region.minY)), y1 = min(y + 16, Int(region.maxY))
+    for y in stride(from: Int(region.minY) / side * side, to: Int(region.maxY), by: side) {
+        let y0 = max(y, Int(region.minY)), y1 = min(y + side, Int(region.maxY))
+        remaining = changed.count
         for index in changed.indices { changed[index] = false }
         for row in y0..<y1 { mark(ay + row * ays, by + row * bys, from: x0, to: x1) }
         for row in (y0 / 2)..<((y1 + 1) / 2) { mark(ac + row * acs, bc + row * bcs, from: cx0, to: cx1) }
         var run: CGRect?
         for tile in changed.indices {
-            let x = first + tile * 16
+            let x = first + tile * side
             if changed[tile] {
-                let rect = CGRect(x: x, y: y, width: min(16, width - x), height: min(16, height - y)).intersection(region)
+                let rect = CGRect(x: x, y: y, width: min(side, width - x), height: min(side, height - y)).intersection(region)
                 run = run.map { $0.union(rect) } ?? rect
             } else if let rect = run { result.append(rect); run = nil }
         }

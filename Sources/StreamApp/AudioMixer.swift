@@ -99,6 +99,32 @@ final class AudioMixer: @unchecked Sendable {
         if echo { echoStatus = canceller == nil ? "Bypassed: echo processor unavailable" : "Waiting for playback reference" }
     }
 
+    /// The converter supplies interleaved stereo. Clip in absolute frame time so
+    /// even an oversized input touches each live slot at most once.
+    static func writeStereo(_ pointer: UnsafePointer<Float>, frames: Int, first: Int64, boundary: Int64,
+                            into samples: inout [Float], positions: UnsafeMutableBufferPointer<Int64>? = nil) {
+        precondition(boundary >= 0)
+        let capacity = samples.count / 2
+        let start = max(first, boundary)
+        let end = min(first + Int64(frames), boundary + Int64(capacity))
+        guard start < end else { return }
+
+        let source = pointer + 2 * Int(start - first)
+        let slot = Int(start % Int64(capacity))
+        let count = Int(end - start)
+        let head = min(count, capacity - slot)
+        samples.withUnsafeMutableBufferPointer { buffer in
+            let destination = buffer.baseAddress!
+            (destination + 2 * slot).update(from: source, count: 2 * head)
+            if head < count {
+                destination.update(from: source + 2 * head, count: 2 * (count - head))
+            }
+        }
+        guard let positions, !positions.isEmpty else { return }
+        for i in 0..<head { positions[slot + i] = start + Int64(i) }
+        for i in head..<count { positions[i - head] = start + Int64(i) }
+    }
+
     /// Separate routing: reference audio never enters the broadcast system bus.
     func appendReference(_ sample: CMSampleBuffer) throws {
         lock.lock()
@@ -120,13 +146,61 @@ final class AudioMixer: @unchecked Sendable {
             if let nextReferencePosition, abs(first - nextReferencePosition) <= 2 { first = nextReferencePosition }
             nextReferencePosition = first + Int64(frames)
             let boundary = max(0, cursor - AudioSync.frames(configuration.microphoneSyncOffsetMs))
-            for frame in 0..<frames {
-                let position = first + Int64(frame)
-                guard position >= boundary, position < boundary + Int64(Self.capacity) else { continue }
-                let slot = Int(position % Int64(Self.capacity))
-                referencePositions[slot] = position
-                reference[slot * 2] = pointer[frame * 2]
-                reference[slot * 2 + 1] = pointer[frame * 2 + 1]
+            referencePositions.withUnsafeMutableBufferPointer { positions in
+                Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary,
+                                 into: &reference, positions: positions)
+            }
+        }
+    }
+
+    /// Copy at most two spans, silencing slots left over from another turn of the ring.
+    static func readEchoBlock(at start: Int64, samples: [Float], positions: [Int64],
+                              into block: inout [Float]) -> Bool {
+        let capacity = positions.count
+        precondition(start >= 0 && start <= Int64.max - 479)
+        precondition(capacity >= 480 && samples.count == capacity * 2 && block.count == 960)
+        let slot = Int(start % Int64(capacity))
+        let head = min(480, capacity - slot)
+        return samples.withUnsafeBufferPointer { source in
+            positions.withUnsafeBufferPointer { tags in
+                block.withUnsafeMutableBufferPointer { output in
+                    var complete = true
+                    func copySpan(from index: Int, to offset: Int, count: Int) {
+                        // One Int64 lane holds the bits of one stereo Float frame. Odd spans
+                        // can start 8 bytes off SIMD alignment. Raw unaligned loads and
+                        // storeBytes copy trivial bits without rebinding the arrays. Mutable
+                        // Array access ensures unique output storage even for a shared input.
+                        typealias Pair = SIMD2<Int64>
+                        let data = UnsafeRawPointer(source.baseAddress! + 2 * index)
+                        let tag = UnsafeRawPointer(tags.baseAddress! + index)
+                        let destination = UnsafeMutableRawPointer(output.baseAddress! + 2 * offset)
+                        let first = start + Int64(offset)
+                        var differences = Pair.zero
+                        var i = 0
+                        while i + 2 <= count {
+                            let byteOffset = i * 8
+                            // Both absolute positions are within start...start+479, even after wrap.
+                            let position = first &+ Int64(i)
+                            let actual = tag.loadUnaligned(fromByteOffset: byteOffset, as: Pair.self)
+                            let diff = actual ^ Pair(position, position &+ 1)
+                            differences |= diff
+                            let pcm = data.loadUnaligned(fromByteOffset: byteOffset, as: Pair.self)
+                            let clean = pcm.replacing(with: Pair.zero, where: diff .!= .zero)
+                            destination.storeBytes(of: clean, toByteOffset: byteOffset, as: Pair.self)
+                            i += 2
+                        }
+                        if differences != .zero { complete = false }
+                        if i < count {
+                            let valid = tags[index + i] == first + Int64(i)
+                            let bits = data.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)
+                            destination.storeBytes(of: valid ? bits : 0, toByteOffset: i * 8, as: UInt64.self)
+                            if !valid { complete = false }
+                        }
+                    }
+                    copySpan(from: slot, to: 0, count: head)
+                    if head < 480 { copySpan(from: 0, to: head, count: 480 - head) }
+                    return complete
+                }
             }
         }
     }
@@ -137,20 +211,10 @@ final class AudioMixer: @unchecked Sendable {
         cleanedStart = -1; nextBlock = start + 480
         guard let canceller else { return }
         let echo = configuration.microphoneEchoCancellationEnabled
-        var hasMicrophone = true
-        var hasReference = true
-        for frame in 0..<480 {
-            let position = start + Int64(frame)
-            let slot = Int(position % Int64(Self.capacity))
-            let micValid = microphonePositions[slot] == position
-            let refValid = echo && referencePositions[slot] == position
-            hasMicrophone = hasMicrophone && micValid
-            hasReference = hasReference && (!echo || refValid)
-            microphoneBlock[frame * 2] = micValid ? microphone[slot * 2] : 0
-            microphoneBlock[frame * 2 + 1] = micValid ? microphone[slot * 2 + 1] : 0
-            referenceBlock[frame * 2] = refValid ? reference[slot * 2] : 0
-            referenceBlock[frame * 2 + 1] = refValid ? reference[slot * 2 + 1] : 0
-        }
+        let hasMicrophone = Self.readEchoBlock(at: start, samples: microphone, positions: microphonePositions,
+                                               into: &microphoneBlock)
+        let hasReference = !echo || Self.readEchoBlock(at: start, samples: reference, positions: referencePositions,
+                                                       into: &referenceBlock)
         // Advance DSP time through gaps; AEC still requires complete reference
         // coverage to publish. NS alone never consumes playback reference.
         let result = referenceBlock.withUnsafeBufferPointer { reference in
@@ -261,15 +325,13 @@ final class AudioMixer: @unchecked Sendable {
                 nextMicrophonePosition = first + Int64(frames)
             }
             let boundary = max(0, cursor - AudioSync.frames(isMicrophone ? configuration.microphoneSyncOffsetMs : configuration.systemAudioSyncOffsetMs))
-            for frame in 0..<frames {
-                let position = first + Int64(frame)
-                guard position >= boundary, position < boundary + Int64(Self.capacity) else { continue }
-                let index = Int(position % Int64(Self.capacity)) * 2
-                if isMicrophone {
-                    microphone[index] = pointer[frame * 2]; microphone[index + 1] = pointer[frame * 2 + 1]
-                    if !microphonePositions.isEmpty { microphonePositions[index / 2] = position }
+            if isMicrophone {
+                microphonePositions.withUnsafeMutableBufferPointer { positions in
+                    Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary,
+                                     into: &microphone, positions: positions)
                 }
-                else { system[index] = pointer[frame * 2]; system[index + 1] = pointer[frame * 2 + 1] }
+            } else {
+                Self.writeStereo(pointer, frames: frames, first: first, boundary: boundary, into: &system)
             }
         }
     }
@@ -291,6 +353,11 @@ final class AudioMixer: @unchecked Sendable {
         let micOffset = AudioSync.frames(c.microphoneSyncOffsetMs)
         let sysOffset = AudioSync.frames(c.systemAudioSyncOffsetMs)
         let processingEnabled = c.microphoneEnabled && (c.microphoneEchoCancellationEnabled || c.microphoneNoiseReductionEnabled) && !synthetic
+        // Keep the biquad delays and partial sums local while the mixer lock is held.
+        // Each bus can be reset independently, so their block boundaries may differ.
+        var micState = microphoneLoudness.state
+        var sysState = systemLoudness.state
+        var outputState = outputLoudness.state
         var offset = 0
         while offset < frames {
             // AEC's microphone and private reference always use the same raw time.
@@ -324,8 +391,8 @@ final class AudioMixer: @unchecked Sendable {
             }
             micPeak = max(micPeak, abs(micLeft), abs(micRight))
             sysPeak = max(sysPeak, abs(sysLeft), abs(sysRight))
-            microphoneLoudness.process(left: micLeft, right: micRight)
-            systemLoudness.process(left: sysLeft, right: sysRight)
+            micState.process(left: micLeft, right: micRight, into: microphoneLoudness)
+            sysState.process(left: sysLeft, right: sysRight, into: systemLoudness)
             let sumLeft = micLeft + sysLeft
             let sumRight = micRight + sysRight
             let linkedPeak = max(abs(sumLeft), abs(sumRight))
@@ -341,13 +408,16 @@ final class AudioMixer: @unchecked Sendable {
             let outRight = sumRight * outputProtectionGain
             destination[frame * 2] = outLeft
             destination[frame * 2 + 1] = outRight
+            outputState.process(left: outLeft, right: outRight, into: outputLoudness)
             outputPeak = max(outputPeak, abs(outLeft), abs(outRight))
-            outputLoudness.process(left: outLeft, right: outRight)
             if micPosition >= 0 { microphone[micIndex] = 0; microphone[micIndex + 1] = 0 }
             if sysPosition >= 0 { system[sysIndex] = 0; system[sysIndex + 1] = 0 }
             }
             offset = end
         }
+        microphoneLoudness.state = micState
+        systemLoudness.state = sysState
+        outputLoudness.state = outputState
         cursor += Int64(frames)
         let reductionPeak = minimumGain < 1 ? -20 * log10(minimumGain) : 0
         let limiterPeak = minimumLimiterGain < 1 ? -20 * log10(minimumLimiterGain) : 0
@@ -397,24 +467,37 @@ final class LoudnessMeter {
                                       a1: -1.69065929318241, a2: 0.73248077421585)
     private static let highPass = Biquad(b0: 1, b1: -2, b2: 1, a1: -1.99004745483398, a2: 0.99007225036621)
     private static let blockFrames = 4_800
-    private var leftShelf = shelf, leftHighPass = highPass
-    private var rightShelf = shelf, rightHighPass = highPass
-    private var sum = 0.0
-    private var count = 0
+    fileprivate struct State {
+        private var leftShelf = shelf, leftHighPass = highPass
+        private var rightShelf = shelf, rightHighPass = highPass
+        private var sum = 0.0
+        private var count = 0
+
+        @inline(__always)
+        mutating func process(left: Float, right: Float, into meter: LoudnessMeter) {
+            let l = leftHighPass.process(leftShelf.process(Double(left)))
+            let r = rightHighPass.process(rightShelf.process(Double(right)))
+            sum += l * l + r * r
+            count += 1
+            guard count == blockFrames else { return }
+            meter.record(sum)
+            sum = 0; count = 0
+        }
+    }
+
+    fileprivate var state = State()
     private var blocks = [Double](repeating: 0, count: 30)
     private var next = 0
     private var filled = 0
 
     func process(left: Float, right: Float) {
-        let l = leftHighPass.process(leftShelf.process(Double(left)))
-        let r = rightHighPass.process(rightShelf.process(Double(right)))
-        sum += l * l + r * r
-        count += 1
-        guard count == Self.blockFrames else { return }
+        state.process(left: left, right: right, into: self)
+    }
+
+    private func record(_ sum: Double) {
         blocks[next] = sum / Double(Self.blockFrames)
         next = (next + 1) % blocks.count
         filled = min(filled + 1, blocks.count)
-        sum = 0; count = 0
     }
 
     var momentary: Double { loudness(blocks: 4) }
@@ -429,9 +512,8 @@ final class LoudnessMeter {
     }
 
     func reset() {
-        leftShelf = Self.shelf; leftHighPass = Self.highPass
-        rightShelf = Self.shelf; rightHighPass = Self.highPass
-        sum = 0; count = 0; next = 0; filled = 0
+        state = State()
+        next = 0; filled = 0
     }
 }
 
@@ -487,8 +569,9 @@ private struct Ducker {
 }
 
 /// Each source owns a converter; AVAudioConverter preserves resampling phase.
-private final class PCMConverter: @unchecked Sendable {
+final class PCMConverter: @unchecked Sendable {
     private let lock = NSLock()
+    private var directStereo = false
     private var inputFormat: AVAudioFormat?
     private var layoutConverter: AVAudioConverter?
     private var planarInput: AVAudioPCMBuffer?
@@ -505,26 +588,41 @@ private final class PCMConverter: @unchecked Sendable {
         layoutConverter?.reset()
     }
 
+    static func supportsDirectStereo(_ format: AVAudioFormat, selection: AudioChannelSelection) -> Bool {
+        // An omitted two-channel layout implies L/R. Leave explicit alternatives
+        // (including channel descriptions and bitmaps) to Core Audio.
+        let stream = format.streamDescription.pointee
+        let flags = kAudioFormatFlagsNativeFloatPacked | (format.isInterleaved ? 0 : kAudioFormatFlagIsNonInterleaved)
+        let stride: UInt32 = format.isInterleaved ? 8 : 4
+        return selection == .deviceDefault && format.sampleRate == 48_000 && format.channelCount == 2 &&
+            (format.channelLayout?.layoutTag ?? kAudioChannelLayoutTag_Stereo) == kAudioChannelLayoutTag_Stereo &&
+            format.commonFormat == .pcmFormatFloat32 && stream.mFormatFlags == flags &&
+            stream.mBytesPerFrame == stride && stream.mFramesPerPacket == 1 && stream.mBytesPerPacket == stride
+    }
+
+    /// The pointer borrows reusable storage only for the duration of consume.
     func convert(_ sample: CMSampleBuffer, selection: AudioChannelSelection = .deviceDefault,
                  consume: (UnsafePointer<Float>, Int) throws -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         guard let description = CMSampleBufferGetFormatDescription(sample) else { throw OutputError.message("Missing audio format") }
         if inputDescription == nil || !CMFormatDescriptionEqual(inputDescription!, otherFormatDescription: description) || self.selection != selection {
             let format = AVAudioFormat(cmAudioFormatDescription: description)
-            inputDescription = description; inputFormat = format
+            inputDescription = nil // Retry setup if layout conversion fails.
             let map = selection.channelMap(channelCount: Int(format.channelCount))
-            // Core Audio's channel-map fast path mis-strides interleaved multichannel
-            // input when reducing channel count. Normalize layout (not routing) first;
+            // Core Audio can mis-stride packed input when reducing channels
+            // or duplicating one stereo channel. Normalize layout first so
             // the mapping converter still selects native channels before downmix/SRC.
             var mappedFormat = format
             layoutConverter = nil; planarInput = nil
-            if map != nil && format.isInterleaved && format.channelCount > 2 {
+            if map != nil && format.isInterleaved && format.channelCount >= 2 {
                 let layout = format.channelLayout ?? AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | format.channelCount)!
                 mappedFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, interleaved: false, channelLayout: layout)
                 layoutConverter = AVAudioConverter(from: format, to: mappedFormat)
                 guard layoutConverter != nil else { throw OutputError.message("Unsupported interleaved device layout") }
             }
             converter = AVAudioConverter(from: mappedFormat, to: target); input = nil; output = nil
+            inputDescription = description; inputFormat = format
+            directStereo = Self.supportsDirectStereo(format, selection: selection)
             self.selection = selection
             if let map { converter?.channelMap = map }
         }
@@ -535,12 +633,27 @@ private final class PCMConverter: @unchecked Sendable {
         if input == nil || input!.frameCapacity < frames {
             input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
         }
-        let needed = AVAudioFrameCount(ceil(Double(frames) * 48_000 / format.sampleRate) + 64)
-        if output == nil || output!.frameCapacity < needed { output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed) }
-        guard let input, let output else { throw OutputError.message("Cannot allocate audio conversion buffers") }
+        guard let input else { throw OutputError.message("Cannot allocate audio conversion buffers") }
         input.frameLength = AVAudioFrameCount(frames)
         let copied = CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: input.mutableAudioBufferList)
         guard copied == noErr else { throw OutputError.message("Cannot read audio samples (\(copied))") }
+        let channels = directStereo ? input.floatChannelData : nil
+        if let channels, format.isInterleaved {
+            try consume(channels[0], frames)
+            return
+        }
+        let needed = AVAudioFrameCount(ceil(Double(frames) * 48_000 / format.sampleRate) + 64)
+        if output == nil || output!.frameCapacity < needed { output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed) }
+        guard let output else { throw OutputError.message("Cannot allocate audio conversion buffers") }
+        if let channels, let destination = output.floatChannelData?[0] {
+            let left = channels[0], right = channels[1]
+            for i in 0..<frames {
+                destination[2 * i] = left[i]
+                destination[2 * i + 1] = right[i]
+            }
+            try consume(destination, frames)
+            return
+        }
         var conversionInput = input
         if let layoutConverter {
             if planarInput == nil || planarInput!.frameCapacity < frames {

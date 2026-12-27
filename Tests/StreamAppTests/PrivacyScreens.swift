@@ -118,7 +118,7 @@ struct PrivacyScreens {
         let truth = item.truth, scene = item.scene
         let seen = item.shots.map { $0.letters.map { Seen(serial: Int($0[0]), rect: rect($0, 1), readable: $0[5] >= 0.3 && $0[6] >= 0.5) } }
         let scans = evaluation.recognize(scene, scenario: .init(name: name, duration: truth.scored, completion: completion) { _ in .init(lines: []) })
-        let off = evaluation.metrics(scene, scans: [], policy: "none", delay: 0.5, name: name)
+        let off = evaluation.metrics(scene, scans: [], policy: "none", delay: PrivacyTimeline.delay, name: name)
 
         /// Letters whose text a scan read, and those it called secret, by scanned frame.
         var known: [Int: (shown: Set<Int>, read: Set<Int>, found: Set<Int>)] = [:]
@@ -147,12 +147,12 @@ struct PrivacyScreens {
         var causes: [Cause: Int] = [:], readableFrames = 0, readable = 0, firstReadable: Int?
         var worst: (frame: Int, rects: [CGRect])?, alike = (covered: 0, all: 0), letters = 0
         var failure: Error?
-        let row = evaluation.metrics(scene, scans: scans, policy: "replacement", delay: 0.5, name: name) { i, covers in
+        let row = evaluation.metrics(scene, scans: scans, policy: "replacement", delay: PrivacyTimeline.delay, name: name) { i, covers in
             do { try drawn(i, evaluation.readStats.plan) } catch { failure = failure ?? error }
             let shown = seen[i].filter(\.readable)
             letters += seen[i].count
             let leaked = shown.filter { evaluation.coverage($0.rect, by: covers) < 0.9 }
-            let ready = evaluation.available(scans, for: scene[i].frame, delay: 0.5)
+            let ready = evaluation.available(scans, for: scene[i].frame, delay: PrivacyTimeline.delay)
             let near = [ready.last { $0.captured <= scene[i].frame.captured }, ready.first { $0.captured > scene[i].frame.captured }].compactMap { $0 }
             var bySecret: [Int: Int] = [:]
             for letter in leaked {
