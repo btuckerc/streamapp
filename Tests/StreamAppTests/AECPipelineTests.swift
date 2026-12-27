@@ -5,6 +5,55 @@ import EchoCancellation
 @testable import StreamApp
 
 struct AECPipelineTests {
+    @Test func echoBlockMatchesAbsolutePositionsAcrossWrapAndGaps() {
+        let capacity = 997
+        let samples = (0..<(capacity * 2)).map { Float($0 + 1) }
+        var block = [Float](repeating: -1, count: 960)
+        for slot in [0, 137, capacity - 480, capacity - 479, capacity - 1] {
+            let start = Int64(capacity * 10 + slot)
+            for gaps in [[], [0], [479], [1, 137, 478], Array(0..<480)] {
+                var positions = [Int64](repeating: -1, count: capacity)
+                var expected = [Float](repeating: 0, count: 960)
+                for frame in 0..<480 {
+                    let position = start + Int64(frame)
+                    let index = Int(position % Int64(capacity))
+                    if gaps.contains(frame) {
+                        positions[index] = position - Int64(capacity)
+                    } else {
+                        positions[index] = position
+                        expected[2 * frame] = samples[2 * index]
+                        expected[2 * frame + 1] = samples[2 * index + 1]
+                    }
+                }
+                let complete = AudioMixer.readEchoBlock(at: start, samples: samples, positions: positions, into: &block)
+                #expect(complete == gaps.isEmpty)
+                #expect(block == expected)
+            }
+        }
+    }
+
+    @Test func deviceResetDiscardsReferenceAndResumesAtPartialPull() throws {
+        let time = CMClockGetTime(CMClockGetHostTimeClock())
+        let mixer = AudioMixer()
+        mixer.reset(configuration: configuration(), synthetic: false, epoch: time.seconds)
+        try mixer.appendReference(sample(time: time, frames: 1440, left: 0, right: 0))
+        try mixer.append(sample(time: time, frames: 1440, left: 0.3, right: -0.2), microphone: true)
+        var partial = [Float](repeating: 0, count: 274)
+        partial.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(mixer.echoCancellationStatus == "Active")
+        mixer.silenceMicrophone()
+        let resumed = CMTimeAdd(time, CMTime(value: 137, timescale: 48_000))
+        try mixer.append(sample(time: resumed, frames: 960, left: 0.2, right: -0.1), microphone: true)
+        var block = [Float](repeating: 0, count: 960)
+        block.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(block[0] == 0.2 && block[1] == -0.1)
+        #expect(mixer.echoCancellationStatus == "Bypassed: playback reference missing or stale")
+        let next = CMTimeAdd(resumed, CMTime(value: 480, timescale: 48_000))
+        try mixer.appendReference(sample(time: next, frames: 480, left: 0, right: 0))
+        block.withUnsafeMutableBufferPointer { mixer.pull(into: $0) }
+        #expect(mixer.echoCancellationStatus == "Active")
+    }
+
     @Test func referenceNeverLeaksIntoSystemMixAndMissingReferencePreservesStereo() throws {
         let time = CMClockGetTime(CMClockGetHostTimeClock())
         let mic = try sample(time: time, frames: 960, left: 0.2, right: -0.1)

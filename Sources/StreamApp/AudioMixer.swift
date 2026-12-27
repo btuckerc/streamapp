@@ -153,26 +153,45 @@ final class AudioMixer: @unchecked Sendable {
         }
     }
 
+    /// Copy at most two spans, silencing slots left over from another turn of the ring.
+    static func readEchoBlock(at start: Int64, samples: [Float], positions: [Int64],
+                              into block: inout [Float]) -> Bool {
+        let capacity = positions.count
+        precondition(start >= 0 && capacity >= 480 && samples.count == capacity * 2 && block.count == 960)
+        let slot = Int(start % Int64(capacity))
+        let head = min(480, capacity - slot)
+        return samples.withUnsafeBufferPointer { source in
+            positions.withUnsafeBufferPointer { tags in
+                block.withUnsafeMutableBufferPointer { output in
+                    var complete = true
+                    func copySpan(from index: Int, to offset: Int, count: Int) {
+                        let destination = output.baseAddress! + 2 * offset
+                        destination.update(from: source.baseAddress! + 2 * index, count: 2 * count)
+                        let first = start + Int64(offset)
+                        for i in 0..<count where tags[index + i] != first + Int64(i) {
+                            destination[2 * i] = 0
+                            destination[2 * i + 1] = 0
+                            complete = false
+                        }
+                    }
+                    copySpan(from: slot, to: 0, count: head)
+                    if head < 480 { copySpan(from: 0, to: head, count: 480 - head) }
+                    return complete
+                }
+            }
+        }
+    }
+
     /// Cache one complete DSP block, independent of the caller's pull size.
     /// Incomplete blocks bypass in place; no samples are delayed or replayed.
     private func prepareEchoBlock(at start: Int64) {
         cleanedStart = -1; nextBlock = start + 480
         guard let canceller else { return }
         let echo = configuration.microphoneEchoCancellationEnabled
-        var hasMicrophone = true
-        var hasReference = true
-        for frame in 0..<480 {
-            let position = start + Int64(frame)
-            let slot = Int(position % Int64(Self.capacity))
-            let micValid = microphonePositions[slot] == position
-            let refValid = echo && referencePositions[slot] == position
-            hasMicrophone = hasMicrophone && micValid
-            hasReference = hasReference && (!echo || refValid)
-            microphoneBlock[frame * 2] = micValid ? microphone[slot * 2] : 0
-            microphoneBlock[frame * 2 + 1] = micValid ? microphone[slot * 2 + 1] : 0
-            referenceBlock[frame * 2] = refValid ? reference[slot * 2] : 0
-            referenceBlock[frame * 2 + 1] = refValid ? reference[slot * 2 + 1] : 0
-        }
+        let hasMicrophone = Self.readEchoBlock(at: start, samples: microphone, positions: microphonePositions,
+                                               into: &microphoneBlock)
+        let hasReference = !echo || Self.readEchoBlock(at: start, samples: reference, positions: referencePositions,
+                                                       into: &referenceBlock)
         // Advance DSP time through gaps; AEC still requires complete reference
         // coverage to publish. NS alone never consumes playback reference.
         let result = referenceBlock.withUnsafeBufferPointer { reference in
