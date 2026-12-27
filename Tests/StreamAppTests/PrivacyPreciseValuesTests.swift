@@ -59,6 +59,25 @@ struct PrivacyPreciseValuesTests {
         }
     }
 
+    @Test func splitSegmentsRetainTheirCredentialContext() {
+        for (line, expected) in [
+            ("mysql.. //read er .. PurpleFox0123@db. internal", "PurpleFox0123"),
+            ("Yourverification code is 824317. OK", "824317"),
+            ("Bearer eyJabcde9. eyJvwxyz1. C42u_X1 Keep", "eyJabcde9. eyJvwxyz1. C42u_X1"),
+            ("Login password is River6 LDPqr7. Thanks", "River6 LDPqr7."),
+            ("Backup code: qYdf4tPn03as6Dze8 Copy", "qYdf4tPn03as6Dze8")
+        ] {
+            #expect(detector.preciseValues(in: line).map { String(line[$0]) } == [expected], "\(line)")
+        }
+        let digest = String(repeating: "acbd1234", count: 5)
+        #expect(detector.isMetadata("GIT_COMMIT=\(digest)"))
+        #expect(detector.isMetadata(#""token_type":"#))
+        #expect(!detector.isMetadata("token_type=privateValue"))
+        #expect(!detector.isMetadata("PASSWORD_HASH=\(digest)"))
+        #expect(!detector.isMetadata("GIT_COMMIT=\(digest) token=secret"))
+        #expect(!detector.isMetadata("API_KEY=\(digest)"))
+    }
+
     @Test func separatedColumnsRequireContext() {
         for (cell, code) in [("853 284 15s", "853 284"), ("ab34-de56-3bd1 Copy", "ab34-de56-3bd1")] {
             #expect(detector.preciseValues(in: cell).isEmpty)

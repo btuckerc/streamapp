@@ -467,7 +467,48 @@ extension PrivacyScanner {
                 hide(right, after: lines[current].box); current = right
             }
         }
-        for i in lines.indices where lines[i].codeLabel {
+        // Consider only the nearest row below each field, including captions
+        // that block a more distant token. Keep input order for row extensions.
+        var fields: [(Int, Int)] = []
+        for i in lines.indices where lines[i].codeLabel || lines[i].readableLabel {
+            let name = lines[i].box
+            guard !lines[i].prompt, !lines[i].hasValue else { continue }
+            let unit = name.height * aspect
+            let below = lines.indices.filter { j in
+                let box = lines[j].box
+                return box.maxY <= name.midY && name.minY - box.maxY <= 2.3 * name.height
+                    && abs(box.minX - name.minX) <= 1.6 * unit && sharesPane(lines[i], lines[j])
+            }.max { lines[$0].box.maxY < lines[$1].box.maxY }
+            guard let j = below, !lines[j].hasValue, lines[j].labelBox == nil, !lines[j].startsNewField else { continue }
+            if lines[j].plausibleValue || lines[j].codeValue || (lines[i].codeLabel && lines[j].leadingCode != nil) {
+                fields.append((i, j))
+            }
+        }
+        // Two separate columns with aligned names and values establish a
+        // stacked form. Otherwise a distant caption can look like a value
+        // beside the first name, or block the value underneath it.
+        var stacked = Set<Int>()
+        let candidates = fields.filter { i, j in
+            guard !lines[j].codeLabel, !lines[j].isProse else { return false }
+            let name = lines[i].box
+            // Preserve a value already present beside the label.
+            guard let right = next(after: name, of: i, reach: 28 * name.height * aspect),
+                  !lines[right].codeLabel, lines[right].labelBox == nil else { return true }
+            return !lines[right].codeValue && lines[right].leadingCode == nil &&
+                lines[right].box.minX - name.maxX > 4 * name.height * aspect
+        }
+        for (i, j) in candidates {
+            let name = lines[i].box, value = lines[j].box
+            if candidates.contains(where: { other, below in
+                let peer = lines[other].box, field = lines[below].box
+                return abs(peer.midY - name.midY) < 0.5 * min(peer.height, name.height)
+                    && abs(field.midY - value.midY) < 0.5 * min(field.height, value.height)
+                    && (name.maxX < peer.minX && value.maxX < field.minX ||
+                        peer.maxX < name.minX && field.maxX < value.minX)
+                    && sharesPane(lines[i], lines[other]) && sharesPane(lines[j], lines[below])
+            }) { stacked.insert(i) }
+        }
+        for i in lines.indices where lines[i].codeLabel && !stacked.contains(i) {
             let name = lines[i].box
             if let j = next(after: name, of: i, reach: 28 * name.height * aspect) {
                 if lines[j].codeValue { hidden.append(lines[j].box) }
@@ -495,7 +536,7 @@ extension PrivacyScanner {
         // A lone label must never reach across a wide gap.
         var pairs: [Int: Int] = [:]
         for i in lines.indices {
-            guard let l = lines[i].labelBox, !lines[i].prompt || lines[i].readableLabel,
+            guard let l = lines[i].labelBox, !stacked.contains(i), !lines[i].prompt || lines[i].readableLabel,
                   let j = next(after: l, of: i, reach: 32 * l.height * aspect),
                   lines[j].plausibleValue || lines[j].rawStartCouldContinue == true, !lines[j].startsNewField,
                   lines[j].labelBox == nil, lines[j].box.width >= 4 * l.height * aspect else { continue }
@@ -518,7 +559,7 @@ extension PrivacyScanner {
             }.count >= 3
         }
         for index in lines.indices {
-            guard let l = lines[index].labelBox else { continue }
+            guard let l = lines[index].labelBox, !stacked.contains(index) else { continue }
             if let value = next(after: l, of: index, reach: 4 * l.height * aspect) {
                 if lines[value].startsNewField && lines[index].prompt { continue }
                 hide(value, after: l); extendRow(value)
@@ -531,24 +572,16 @@ extension PrivacyScanner {
                 if !lines[index].readableLabel { wrappedLabels.append((index, l)) }
             }
         }
-        // In a form the value is often indented below a field name. Only
-        // accept the first row underneath. Skip a label that already has a
-        // value beside it, so an unrelated row can't extend its reach.
-        for i in lines.indices where lines[i].codeLabel || lines[i].readableLabel {
-            let name = lines[i].box
-            guard !lines[i].prompt, !lines[i].hasValue,
-                  next(after: name, of: i, reach: 28 * name.height * aspect) == nil, pairs[i] == nil else { continue }
-            let unit = name.height * aspect
-            let below = lines.indices.filter { j in
-                let box = lines[j].box
-                return box.maxY <= name.midY && name.minY - box.maxY <= 2.3 * name.height
-                    && abs(box.minX - name.minX) <= 1.6 * unit && sharesPane(lines[i], lines[j])
-            }.max { lines[$0].box.maxY < lines[$1].box.maxY }
-            guard let j = below, !lines[j].hasValue, lines[j].labelBox == nil, !lines[j].startsNewField else { continue }
-            if lines[i].codeLabel, let code = lines[j].leadingCode { hidden.append(code) }
-            else if lines[j].plausibleValue || lines[j].codeValue {
-                hide(j, after: lines[j].box); extendRow(j)
+        for (i, j) in fields {
+            if stacked.contains(i) {
+                // A neighboring column never belongs to this value.
+                hidden.append(lines[i].codeLabel ? lines[j].leadingCode ?? lines[j].box : lines[j].box)
+                continue
             }
+            guard pairs[i] == nil,
+                  next(after: lines[i].box, of: i, reach: 28 * lines[i].box.height * aspect) == nil else { continue }
+            if lines[i].codeLabel, let code = lines[j].leadingCode { hidden.append(code) }
+            else { hide(j, after: lines[j].box); extendRow(j) }
         }
         for index in lines.indices where lines[index].endsInCredential { extendRow(index) }
         var continued = Set<Int>()

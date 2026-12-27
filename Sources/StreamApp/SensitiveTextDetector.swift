@@ -243,7 +243,7 @@ struct SensitiveTextDetector {
 
     // A code needs a purpose. Unqualified "code" also occurs in HTTP responses,
     // receipts, programming tools and many other places where numbers are public.
-    private static let codeName = #"(?:p[i1l]\s*n|otp|puk|cvv|cvc|passcode|safe combination|one[- ]?time password|(?:2fa|mfa|verification|confirmation|authentication|login|sign[- ]?in|security|backup|recove[ri]y|one[- ]?time|access|invitation|authorization|unlock|entry|door|alarm|disarm|keypad|locker|lockbox|lock|password reset)[ _-]?code)"#
+    private static let codeName = #"(?:p[i1l]\s*n|otp|puk|cvv|cvc|passcode|safe combination|one[- ]?time password|(?:2fa|mfa|(?:your)?verification|confirmation|authentication|log[i1l]?n|sign[- ]?in|security|backup|recove[ri]y|one[- ]?time|access|invitation|authorization|unlock|entry|door|alarm|disarm|keypad|locker|lockbox|lock|password reset)[ _-]?code)"#
     private static let codeShape = #"(?:[a-z0-9]{3,6}(?:\s*[-–]\s*[a-z0-9]{3,6}){1,7}|[0-9]{3,4}(?: [0-9]{3,4}){1,2}|[0-9]{4,8})"#
     private static let codeLabel = try! NSRegularExpression(pattern: #"\b\#(codeName)(?:\s*\((?:cvv|cvc)\))?(?:\s+is)?\s*[:=.'’]*$"#, options: [.caseInsensitive])
     private static let codeCell = try! NSRegularExpression(pattern: #"^\#(codeShape)(?=\s|$)"#, options: [.caseInsensitive])
@@ -251,7 +251,7 @@ struct SensitiveTextDetector {
         // A code without a qualified label requires a sign-in or verification action.
         try! NSRegularExpression(pattern: #"\b(?:verify|confirm|authorize|authenticate)\b[^.?!]{0,48}\b(?:with|using)\s+(?:this |the )?code[: ]+([0-9]{4,8})\b"#, options: [.caseInsensitive]),
         // Lost hyphens between groups, or a recovery key written as hex.
-        try! NSRegularExpression(pattern: #"\b(?:backup|recove[ri]y)[ _-]?code[\s:=.'’]+((?-i:[A-Z0-9]{4}(?:\s+[A-Z0-9]{4}){2,7})|[a-f0-9]{24,64})(?!\w)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:backup|recove[ri]y)[ _-]?code[\s:=.'’]+((?-i:[A-Z0-9]{4}(?:\s+[A-Z0-9]{4}){2,7})|[a-f0-9]{24,64}|(?=[a-z0-9_-]{0,63}\d)[a-z0-9_-]{16,64})(?!\w)"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b\#(codeName)(?:\s+is)?[\s:=.'’]+(\#(codeShape))(?![a-z0-9-])"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(\#(codeShape))\s+(?:(?:as|is) (?:your |the )?\#(codeName)\b|to (?:finish |complete )?(?:sign(?:ing)?[ -]?in|log(?:ging)?[ -]?in|verify|authenticate)\b)"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:verify|confirm|authenticate)\b.{0,48}?\b(?:enter|use|type)\s+(\#(codeShape))\b"#, options: [.caseInsensitive]),
@@ -316,8 +316,16 @@ struct SensitiveTextDetector {
         try! NSRegularExpression(pattern: #"\b[A-Z][A-Z_ ]{1,32}(?:TOK[E3]|S[E3]CR[E3]|P[A4]SSW[O0])[A-Za-z0-9]{1,3}["']([A-Za-z0-9_+/. -]{16,})["']"#),
         // Provider separators can become spaces, splitting both the prefix and payload.
         try! NSRegularExpression(pattern: #"\b((?:[s5]\s*k-\s*[a-z]{1,4}\s*[a-z]?\s*-|gh[il][)J]\s+|whsec\s+|glpat-\s*)\s*[a-z0-9_+/-]{3,})"#, options: [.caseInsensitive]),
+        // In a query parameter, OCR may omit an assignment operator or
+        // break a padded value into words. Retain the entire uncertain
+        // span up to the next query separator. Never shorten another match.
+        try! NSRegularExpression(pattern: #"[?&]\s*(?:[\w -]{0,24}?(?:t[o0]ken|secret|passwo\s*rd|api[ _-]?key))\s*=\s*([\w+/%=-]{3,}(?:\s+[\w+/%=-]+){1,8})(?=&)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"[?&]\s*(api[ _-]?k[e&][a-z ]{0,6}\s+(?:test|live|proj)\s+[a-z0-9_-]{12,})(?=&|$)"#, options: [.caseInsensitive]),
+        // The periods in a compact three-part bearer token can become
+        // separate words. Keep all three opaque segments together.
+        try! NSRegularExpression(pattern: #"\b(eyJ[a-z0-9_-]{5,}\s*\.\s*eyJ[a-z0-9_-]{5,}\s*\.\s*[a-z0-9_-]{6,})"#, options: [.caseInsensitive]),
         // Preserve usernames, hosts and the remainder of a connection string.
-        try! NSRegularExpression(pattern: #"(?::|[.'][.'])\s*(?://|[Iil|/]{2})[^\s/:@]*?(?::|[.'][.'])\s*([^\s/]+(?:\s+[^\s/@]+)*?)@(?=[\w\[])"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"(?::|[.'][.'])\s*(?://|[Iil|/]{2})\s*[^\s/:@]*?(?:\s+[^\s/:@]{1,48}){0,3}?\s*(?::|[.'][.'])\s*([^\s/]+(?:\s+[^\s/@]+)*?)@(?=[\w\[])"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:authoriz[a3]tion\s*[:.'’]+\s*(?:basic|token|be[a3]\s*r\s*e\s*r)\s*|be[a3]\s*r\s*e\s*r\s+)([a-z0-9._~+/-]+[_=]*)"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"((?:gh[pousr][_ ]|\b(?:github_pat_|glpat-|sk-|[s5r]k[_ ](?:live|test)[_ ]|whsec[_ ]|npm_|hf_|xox[abprs]-|A[Il]za|AKIA|ASIA|GOCSPX-))\s*[a-z0-9_+/-]{12,}(?:[\]&$!%][a-z0-9_+/-]+)*=*)"#, options: [.caseInsensitive])
     ]
@@ -349,7 +357,9 @@ struct SensitiveTextDetector {
             }
             let word = line[start...].prefix { !$0.isWhitespace && !"\"',;".contains($0) }
             guard !word.isEmpty, !word.hasPrefix("-"), !word.hasPrefix("("), !word.contains(":"),
-                  !word.dropLast(2).contains("="), !word.contains(".") || word.count == 2 && word.last == ".",
+                  !word.dropLast(2).contains("="), !word.contains(".") || word.count == 2 && word.last == "."
+                    || word.last == "." && !word.dropLast().contains(".")
+                        && word.contains(where: \.isNumber) && word.contains(where: \.isUppercase),
                   word.contains(where: \.isNumber) || word.dropFirst().contains(where: \.isUppercase)
                     || (word.count <= 2 && word.first?.isLetter == true)
                     || (word.count >= 5 && word.allSatisfy(\.isHexDigit))
@@ -460,8 +470,17 @@ struct SensitiveTextDetector {
     // whole observation must be accounted for, including any public scalar.
     private static let metadata = try! NSRegularExpression(pattern:
         #"(?i)^\s*(?:[\w.-]+[ _.-]+){0,3}(?:password|secret|token|bearer[ _-]+token)[ _.-]+(?:rotation|expiry|expiration|expires|ttl|t[h1i]l|lifetime|strength|validation|val\s+idation|length|policy|reminders?|scanning|toggle|visibility|usage|limit|count|budget)(?:[ .:'’=]+(?:[0-9]{1,7}|true|false|on|off|enabled|disabled|strong|weak|good))?\s*$"#)
+    // Match only complete, labelled diagnostics. A bare digest, a password
+    // hash, or another credential on the same line still goes to the detector.
+    private static let diagnostic = try! NSRegularExpression(pattern:
+        #"(?i)^\s*(?:(?:export\s+)?(?:build[ _-]hash|git[ _-]commit|trace[ _-]id)|(?:[a-z]+\s+)?\d\d?:\d\d\s+(?:[a-z]+\s+)?build[ _-]hash)\s*[:=]\s*[a-f0-9lo]{40}\s*$"#)
+    private static let schemeName = try! NSRegularExpression(pattern:
+        #"(?i)^\s*["']?token[ _-]+type["']?\s*[:=]?\s*$"#)
     func isMetadata(_ text: String) -> Bool {
-        Self.metadata.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        let full = NSRange(text.startIndex..., in: text)
+        return Self.metadata.firstMatch(in: text, range: full) != nil
+            || Self.diagnostic.firstMatch(in: text, range: full) != nil
+            || Self.schemeName.firstMatch(in: text, range: full) != nil
     }
 
     private static let fieldStart = try! NSRegularExpression(pattern:
