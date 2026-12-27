@@ -546,8 +546,9 @@ private struct Ducker {
 }
 
 /// Each source owns a converter; AVAudioConverter preserves resampling phase.
-private final class PCMConverter: @unchecked Sendable {
+final class PCMConverter: @unchecked Sendable {
     private let lock = NSLock()
+    private var directStereo = false
     private var inputFormat: AVAudioFormat?
     private var layoutConverter: AVAudioConverter?
     private var planarInput: AVAudioPCMBuffer?
@@ -564,26 +565,41 @@ private final class PCMConverter: @unchecked Sendable {
         layoutConverter?.reset()
     }
 
+    static func supportsDirectStereo(_ format: AVAudioFormat, selection: AudioChannelSelection) -> Bool {
+        // An omitted two-channel layout implies L/R. Leave explicit alternatives
+        // (including channel descriptions and bitmaps) to Core Audio.
+        let stream = format.streamDescription.pointee
+        let flags = kAudioFormatFlagsNativeFloatPacked | (format.isInterleaved ? 0 : kAudioFormatFlagIsNonInterleaved)
+        let stride: UInt32 = format.isInterleaved ? 8 : 4
+        return selection == .deviceDefault && format.sampleRate == 48_000 && format.channelCount == 2 &&
+            (format.channelLayout?.layoutTag ?? kAudioChannelLayoutTag_Stereo) == kAudioChannelLayoutTag_Stereo &&
+            format.commonFormat == .pcmFormatFloat32 && stream.mFormatFlags == flags &&
+            stream.mBytesPerFrame == stride && stream.mFramesPerPacket == 1 && stream.mBytesPerPacket == stride
+    }
+
+    /// The pointer borrows reusable storage only for the duration of consume.
     func convert(_ sample: CMSampleBuffer, selection: AudioChannelSelection = .deviceDefault,
                  consume: (UnsafePointer<Float>, Int) throws -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         guard let description = CMSampleBufferGetFormatDescription(sample) else { throw OutputError.message("Missing audio format") }
         if inputDescription == nil || !CMFormatDescriptionEqual(inputDescription!, otherFormatDescription: description) || self.selection != selection {
             let format = AVAudioFormat(cmAudioFormatDescription: description)
-            inputDescription = description; inputFormat = format
+            inputDescription = nil // Retry setup if layout conversion fails.
             let map = selection.channelMap(channelCount: Int(format.channelCount))
-            // Core Audio's channel-map fast path mis-strides interleaved multichannel
-            // input when reducing channel count. Normalize layout (not routing) first;
+            // Core Audio can mis-stride packed input when reducing channels
+            // or duplicating one stereo channel. Normalize layout first so
             // the mapping converter still selects native channels before downmix/SRC.
             var mappedFormat = format
             layoutConverter = nil; planarInput = nil
-            if map != nil && format.isInterleaved && format.channelCount > 2 {
+            if map != nil && format.isInterleaved && format.channelCount >= 2 {
                 let layout = format.channelLayout ?? AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | format.channelCount)!
                 mappedFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, interleaved: false, channelLayout: layout)
                 layoutConverter = AVAudioConverter(from: format, to: mappedFormat)
                 guard layoutConverter != nil else { throw OutputError.message("Unsupported interleaved device layout") }
             }
             converter = AVAudioConverter(from: mappedFormat, to: target); input = nil; output = nil
+            inputDescription = description; inputFormat = format
+            directStereo = Self.supportsDirectStereo(format, selection: selection)
             self.selection = selection
             if let map { converter?.channelMap = map }
         }
@@ -594,12 +610,27 @@ private final class PCMConverter: @unchecked Sendable {
         if input == nil || input!.frameCapacity < frames {
             input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
         }
-        let needed = AVAudioFrameCount(ceil(Double(frames) * 48_000 / format.sampleRate) + 64)
-        if output == nil || output!.frameCapacity < needed { output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed) }
-        guard let input, let output else { throw OutputError.message("Cannot allocate audio conversion buffers") }
+        guard let input else { throw OutputError.message("Cannot allocate audio conversion buffers") }
         input.frameLength = AVAudioFrameCount(frames)
         let copied = CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: input.mutableAudioBufferList)
         guard copied == noErr else { throw OutputError.message("Cannot read audio samples (\(copied))") }
+        let channels = directStereo ? input.floatChannelData : nil
+        if let channels, format.isInterleaved {
+            try consume(channels[0], frames)
+            return
+        }
+        let needed = AVAudioFrameCount(ceil(Double(frames) * 48_000 / format.sampleRate) + 64)
+        if output == nil || output!.frameCapacity < needed { output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: needed) }
+        guard let output else { throw OutputError.message("Cannot allocate audio conversion buffers") }
+        if let channels, let destination = output.floatChannelData?[0] {
+            let left = channels[0], right = channels[1]
+            for i in 0..<frames {
+                destination[2 * i] = left[i]
+                destination[2 * i + 1] = right[i]
+            }
+            try consume(destination, frames)
+            return
+        }
         var conversionInput = input
         if let layoutConverter {
             if planarInput == nil || planarInput!.frameCapacity < frames {
