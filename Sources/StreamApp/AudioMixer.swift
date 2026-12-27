@@ -291,6 +291,11 @@ final class AudioMixer: @unchecked Sendable {
         let micOffset = AudioSync.frames(c.microphoneSyncOffsetMs)
         let sysOffset = AudioSync.frames(c.systemAudioSyncOffsetMs)
         let processingEnabled = c.microphoneEnabled && (c.microphoneEchoCancellationEnabled || c.microphoneNoiseReductionEnabled) && !synthetic
+        // Keep the biquad delays and partial sums local while the mixer lock is held.
+        // Each bus can be reset independently, so their block boundaries may differ.
+        var micState = microphoneLoudness.state
+        var sysState = systemLoudness.state
+        var outputState = outputLoudness.state
         var offset = 0
         while offset < frames {
             // AEC's microphone and private reference always use the same raw time.
@@ -324,8 +329,8 @@ final class AudioMixer: @unchecked Sendable {
             }
             micPeak = max(micPeak, abs(micLeft), abs(micRight))
             sysPeak = max(sysPeak, abs(sysLeft), abs(sysRight))
-            microphoneLoudness.process(left: micLeft, right: micRight)
-            systemLoudness.process(left: sysLeft, right: sysRight)
+            micState.process(left: micLeft, right: micRight, into: microphoneLoudness)
+            sysState.process(left: sysLeft, right: sysRight, into: systemLoudness)
             let sumLeft = micLeft + sysLeft
             let sumRight = micRight + sysRight
             let linkedPeak = max(abs(sumLeft), abs(sumRight))
@@ -341,13 +346,16 @@ final class AudioMixer: @unchecked Sendable {
             let outRight = sumRight * outputProtectionGain
             destination[frame * 2] = outLeft
             destination[frame * 2 + 1] = outRight
+            outputState.process(left: outLeft, right: outRight, into: outputLoudness)
             outputPeak = max(outputPeak, abs(outLeft), abs(outRight))
-            outputLoudness.process(left: outLeft, right: outRight)
             if micPosition >= 0 { microphone[micIndex] = 0; microphone[micIndex + 1] = 0 }
             if sysPosition >= 0 { system[sysIndex] = 0; system[sysIndex + 1] = 0 }
             }
             offset = end
         }
+        microphoneLoudness.state = micState
+        systemLoudness.state = sysState
+        outputLoudness.state = outputState
         cursor += Int64(frames)
         let reductionPeak = minimumGain < 1 ? -20 * log10(minimumGain) : 0
         let limiterPeak = minimumLimiterGain < 1 ? -20 * log10(minimumLimiterGain) : 0
@@ -397,24 +405,37 @@ final class LoudnessMeter {
                                       a1: -1.69065929318241, a2: 0.73248077421585)
     private static let highPass = Biquad(b0: 1, b1: -2, b2: 1, a1: -1.99004745483398, a2: 0.99007225036621)
     private static let blockFrames = 4_800
-    private var leftShelf = shelf, leftHighPass = highPass
-    private var rightShelf = shelf, rightHighPass = highPass
-    private var sum = 0.0
-    private var count = 0
+    fileprivate struct State {
+        private var leftShelf = shelf, leftHighPass = highPass
+        private var rightShelf = shelf, rightHighPass = highPass
+        private var sum = 0.0
+        private var count = 0
+
+        @inline(__always)
+        mutating func process(left: Float, right: Float, into meter: LoudnessMeter) {
+            let l = leftHighPass.process(leftShelf.process(Double(left)))
+            let r = rightHighPass.process(rightShelf.process(Double(right)))
+            sum += l * l + r * r
+            count += 1
+            guard count == blockFrames else { return }
+            meter.record(sum)
+            sum = 0; count = 0
+        }
+    }
+
+    fileprivate var state = State()
     private var blocks = [Double](repeating: 0, count: 30)
     private var next = 0
     private var filled = 0
 
     func process(left: Float, right: Float) {
-        let l = leftHighPass.process(leftShelf.process(Double(left)))
-        let r = rightHighPass.process(rightShelf.process(Double(right)))
-        sum += l * l + r * r
-        count += 1
-        guard count == Self.blockFrames else { return }
+        state.process(left: left, right: right, into: self)
+    }
+
+    private func record(_ sum: Double) {
         blocks[next] = sum / Double(Self.blockFrames)
         next = (next + 1) % blocks.count
         filled = min(filled + 1, blocks.count)
-        sum = 0; count = 0
     }
 
     var momentary: Double { loudness(blocks: 4) }
@@ -429,9 +450,8 @@ final class LoudnessMeter {
     }
 
     func reset() {
-        leftShelf = Self.shelf; leftHighPass = Self.highPass
-        rightShelf = Self.shelf; rightHighPass = Self.highPass
-        sum = 0; count = 0; next = 0; filled = 0
+        state = State()
+        next = 0; filled = 0
     }
 }
 
