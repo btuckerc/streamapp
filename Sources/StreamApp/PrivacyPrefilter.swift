@@ -14,7 +14,7 @@ struct PrivacyPrefilter {
         let substitutions: [Character: String] = ["a": "83@", "i": "1l", "e": "&", "s": "$5", "o": "0",
                                                  "l": "1|!", "x": "&@$|!()[]{}<'%"]
         var offset = 0
-        for stem in ["ap", "sec", "tok", "pas", "pwd", "acc", "pri", "str", "sig",
+        for stem in ["ap", "sec", "tok", "pas", "pwd", "acc", "pr", "ad", "de", "str", "sig",
                      "ak", "asi", "gh", "gi", "sk", "rk", "xo", "ht", "ai", "sg", "ey", "aut",
                      "bea", "gl", "np", "hf", "liv", "pi", "pu", "cv", "otp", "wi", "rec", "enc", "res", "hos", "se",
                      "sid", "wh", "go", "red", "net", "sql", "mys", "mar", "doc", "az", "ve", "co", "al", "lo"] {

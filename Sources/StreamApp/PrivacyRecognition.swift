@@ -34,7 +34,8 @@ extension PrivacyScanner {
         guard ["key", "keyid", "secret", "token", "password", "passwd", "pwd", "passphrase", "authorization"]
             .contains(where: { compact.hasSuffix($0) }) else { return false }
         if compact == "authorization" || compact == "proxyauthorization" { return true }
-        return SensitiveTextDetector().secretLabelRange(in: compact) != nil
+        let detector = SensitiveTextDetector()
+        return detector.secretLabelRange(in: compact) != nil || detector.secretLabelRange(in: trimmed) != nil
     }
 
     /// Locate a value within a positive match. A colon in a scheme and an
@@ -132,6 +133,15 @@ extension PrivacyScanner {
             record.line.plausibleValue = text.utf8.count >= 8 && !record.line.startsNewField
                 && (text.contains(where: \.isNumber) || text.dropFirst().contains(where: \.isUppercase))
                 && (text.contains(where: \.isLetter) || text.allSatisfy { $0.isNumber || $0.isWhitespace })
+            // A grouped app password can be entirely lowercase. It still
+            // needs a credential label and an aligned field in this pane.
+            if text.utf8.count == 19 && text.utf8.allSatisfy({ $0 == 32 || (97...122).contains($0) }) {
+                let groups = text.split(separator: " ")
+                if groups.count == 4, groups.allSatisfy({ $0.utf8.count == 4 }) {
+                    record.line.plausibleValue = true
+                    record.line.isProse = false
+                }
+            }
             // The line's mean glyph advance: long lines of one pane agreeing on it establish a monospace grid.
             if text.count >= 16 { record.line.advance = box.width / CGFloat(text.count) }
             let code = detector.codeContext(text)

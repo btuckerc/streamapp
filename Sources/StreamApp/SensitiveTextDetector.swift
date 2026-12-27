@@ -57,7 +57,7 @@ struct SensitiveTextDetector {
     // A detached uppercase environment-variable suffix loses the "_" from
     // DB_PASS when Vision emits it as two words. Require an identifier prefix.
     private static let detachedSuffix = try! NSRegularExpression(pattern:
-        #"(?:\b[A-Z][A-Z0-9_]+ PASS|\b(?i:(?:access[_ -]?key|token|api[_ -]?key) ID|(?:recovery|wireless|encryption|restricted|setup|host|wi[- ]?fi)[_ -]?key))["']?[:=]?$"#)
+        #"(?:\b[A-Z][A-Z0-9_]+ PASS|\b(?i:(?:access[_ -]?key|token|api[_ -]?key) ID|(?:recovery|wireless|encryption|restricted|setup|admin|deploy|pre[ _-]?shared|host|wi[- ]?fi)[_ -]?key))["']?[:=.]?$"#)
     // Fast OCR returns the value beside an assignment label as a separate observation.
     private static let labelPattern = try! NSRegularExpression(pattern: #"\#(credentialName)[A-Za-z0-9_.-]*["']?(?:[:=]|'\.|\.')?["']?$"#, options: [.caseInsensitive])
 
@@ -243,11 +243,12 @@ struct SensitiveTextDetector {
 
     // A code needs a purpose. Unqualified "code" also occurs in HTTP responses,
     // receipts, programming tools and many other places where numbers are public.
-    private static let codeName = #"(?:p[i1l]\s*n|otp|puk|cvv|cvc|passcode|safe combination|one[- ]?time password|(?:2fa|mfa|(?:your)?verification|confirmation|authentication|log[i1l]?n|sign[- ]?in|security|backup|recove[ri]y|one[- ]?time|access|invitation|authorization|unlock|entry|door|alarm|disarm|keypad|locker|lockbox|lock|password reset)[ _-]?code)"#
+    private static let codeName = #"(?:p[i1l]\s*n|otp|puk|cvv|cvc|passcode|(?:locker|safe|lock) combination|one[- ]?time password|(?:2fa|mfa|(?:your)?verification|confirmation|authentication|pairing|invite|log[i1l]?n|sign[- ]?in|security|backup|recove[ri]y|one[- ]?time|access|invitation|authorization|unlock|entry|door|alarm|disarm|keypad|locker|lockbox|lock|password reset)[ _-]?code)"#
     private static let codeShape = #"(?:[a-z0-9]{3,6}(?:\s*[-–]\s*[a-z0-9]{3,6}){1,7}|[0-9]{3,4}(?: [0-9]{3,4}){1,2}|[0-9]{4,8})"#
-    private static let codeLabel = try! NSRegularExpression(pattern: #"\b\#(codeName)(?:\s*\((?:cvv|cvc)\))?(?:\s+is)?\s*[:=.'’]*$"#, options: [.caseInsensitive])
+    private static let codeLabel = try! NSRegularExpression(pattern: #"\b(?:\#(codeName)|(?:backup|recove[ri]y)[ _-]?code\s*[#]?\s*[0-9Il]{1,2})(?:\s*\((?:cvv|cvc)\))?(?:\s+is)?\s*[:=.'’]*$"#, options: [.caseInsensitive])
     private static let codeCell = try! NSRegularExpression(pattern: #"^\#(codeShape)(?=\s|$)"#, options: [.caseInsensitive])
     private static let codes = [
+        try! NSRegularExpression(pattern: #"\b(?:lock(?:er)?|safe)\s+combination[ :=.'’]+(\d{1,3}(?:\s*[-–]\s*\d(?:\s?\d){0,2}){2,4})(?!\d)"#, options: [.caseInsensitive]),
         // A code without a qualified label requires a sign-in or verification action.
         try! NSRegularExpression(pattern: #"\b(?:verify|confirm|authorize|authenticate)\b[^.?!]{0,48}\b(?:with|using)\s+(?:this |the )?code[: ]+([0-9]{4,8})\b"#, options: [.caseInsensitive]),
         // Lost hyphens between groups, or a recovery key written as hex.
@@ -259,7 +260,7 @@ struct SensitiveTextDetector {
     private static let arguments = [
         // Short flags have different meanings in different programs.
         try! NSRegularExpression(pattern: #"(?<!\S)-[-_]?\s*u(?:se\s*r)?[ =]+["']?[^\s:]+?(?:\s+\w{1,2})?(?::|[.'][.'])\s*([^\s"']+)"#),
-        try! NSRegularExpression(pattern: #"\b(?:sqlc(?:m|th)d\b.{0,180}?\s-\s*(?-i:P)|(?:mysql|mariadb|sshpass|az\s+login|doc\s*ker\s+login|service-\s*principal)\b.{0,180}?\s-\s*(?-i:p)|redis-cli\b.{0,180}?\s-a)\s*["']?((?!--)[^\s"']+)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:sqlc(?:m|th)d\b.{0,180}?\s-\s*(?-i:P)|(?:mysql|mariadb|sshpass|az\s+login|doc\s*ker\s+login|service-\s*principal)\b.{0,180}?\s-\s*(?-i:p)|redis-\s*cli\b.{0,180}?\s-\s*a)\s*["']?((?!--)[^\s"']+)"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\bnet\s+use\s+(?:[a-z]:\s+)?(?:\\\\|XX)\S+\s+([^/\s]\S*)"#, options: [.caseInsensitive])
     ]
 
@@ -296,7 +297,7 @@ struct SensitiveTextDetector {
         }
     }
 
-    private static let fieldName = #"(?:(?:api|(?:secret[\x20_-])?access|signing|stream|private|secret|wireless|enc\s*ryption|restricted|host|recovery|setup)[\x20_-]?\s*k(?:ey|w)|\#(credentialName)|passwo\s*[ritl]d|pas\s*swo\s*rd|sec\s*ret|\bpass(?=\s*[:=])|session[_-]?id|\bsid|passcode)"#
+    private static let fieldName = #"(?:(?:api|(?:secret[\x20_-])?access|signing|stream|private|secret|wireless|enc\s*ryption|restricted|host|recovery|setup|admin|pre[ _-]?shared|wi[ _-]?fi|deploy)[\x20_-]?\s*k(?:ey|w)|\#(credentialName)|passwo\s*[ritl]d|pas\s*swo\s*rd|sec\s*ret|\bpass(?=\s*[:=])|ses\s*sion[_-]?id|\bsid|passcode)"#
     // A quote inside an unquoted value is payload. Only a matching pair
     // followed by a real delimiter can close a quoted value.
     private static let field = try! NSRegularExpression(pattern: #"""
@@ -325,7 +326,7 @@ struct SensitiveTextDetector {
         // separate words. Keep all three opaque segments together.
         try! NSRegularExpression(pattern: #"\b(eyJ[a-z0-9_-]{5,}\s*\.\s*eyJ[a-z0-9_-]{5,}\s*\.\s*[a-z0-9_-]{6,})"#, options: [.caseInsensitive]),
         // Preserve usernames, hosts and the remainder of a connection string.
-        try! NSRegularExpression(pattern: #"(?::|[.'][.'])\s*(?://|[Iil|/]{2})\s*[^\s/:@]*?(?:\s+[^\s/:@]{1,48}){0,3}?\s*(?::|[.'][.'])\s*([^\s/]+(?:\s+[^\s/@]+)*?)@(?=[\w\[])"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"(?::|[.'][.'])\s*(?://|[Iil|/]{2})\s*[^\s/:@]*?(?:\s+[^\s/:@]{1,48}){0,3}?\s*(?::|[.'][.'])\s*([^\s/]+(?:\s+[^\s/@]+)*?)\s*@(?=[\w\[])"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:authoriz[a3]tion\s*[:.'’]+\s*(?:basic|token|be[a3]\s*r\s*e\s*r)\s*|be[a3]\s*r\s*e\s*r\s+)([a-z0-9._~+/-]+[_=]*)"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"((?:gh[pousr][_ ]|\b(?:github_pat_|glpat-|sk-|[s5r]k[_ ](?:live|test)[_ ]|whsec[_ ]|npm_|hf_|xox[abprs]-|A[Il]za|AKIA|ASIA|GOCSPX-))\s*[a-z0-9_+/-]{12,}(?:[\]&$!%][a-z0-9_+/-]+)*=*)"#, options: [.caseInsensitive])
     ]

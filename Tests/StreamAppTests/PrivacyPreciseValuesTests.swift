@@ -84,7 +84,18 @@ struct PrivacyPreciseValuesTests {
             #expect(!detector.codeContext(cell).value)
             #expect(detector.codeValueRange(in: cell).map { String(cell[$0]) } == code)
         }
-        #expect(detector.codeContext("Your temporary PIN is").label)
+        for label in ["Your temporary PIN is", "Backup code #12", "Pairing code", "Recovery code 8", "Team invite code"] {
+            #expect(detector.codeContext(label).label, "\(label)")
+        }
+        #expect(!detector.codeContext("Order code 11").label)
+        #expect(!detector.codeContext("Recovery code 345678").label)
+        #expect(detector.codeContext("39180-52849").value)
+        #expect(PrivacyScanner.isReadableLabel("Storage encryption key"))
+        #expect(PrivacyScanner.isReadableLabel("Coordinator admin key"))
+        for field in ["Router pre-shared key'.", "Admin key", "DEPLOY_KEY="] {
+            #expect(PrivacyPrefilter.shared.needsCheck(field))
+            #expect(detector.secretLabelRange(in: field) != nil)
+        }
         for label in ["env:SMTP PASS", "Access key ID", "settings[ DB PASSWORD' I", "settings[ API KEY ]"] {
             #expect(detector.secretLabelRange(in: label) != nil, "\(label)")
             #expect(detector.preciseValues(in: label).isEmpty, "\(label)")
