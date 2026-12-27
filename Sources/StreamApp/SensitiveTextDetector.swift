@@ -300,17 +300,43 @@ struct SensitiveTextDetector {
     private static let fieldName = #"(?:(?:api|(?:secret[\x20_-])?access|signing|stream|private|secret|wireless|enc\s*ryption|restricted|host|recovery|setup|admin|pre[ _-]?shared|wi[ _-]?fi|deploy)[\x20_-]?\s*k(?:ey|w)|\#(credentialName)|passwo\s*[ritl]d|pas\s*swo\s*rd|sec\s*ret|\bpass(?=\s*[:=])|ses\s*sion[_-]?id|\bsid|passcode)"#
     // A completed field label can include its owner. Do not reinterpret
     // an assignment such as "password: for someone" as a field label.
+    private static let ownedField = #"(?:\#(fieldName)|\#(codeName))"#
+    private static let namePart = #"(?-i:\p{Lu}\p{Ll}{1,24})"#
+    private static let displayName = #"\#(namePart)(?:\s+\#(namePart)){1,3}"#
+    private static let qualifier = #"\s+for(?:\s+|(?=(?-i:\p{Lu})))(?:[\w.-]{1,32}|\#(displayName)|\#(namePart)\s+\p{Ll}{1,4}\s+\#(namePart)(?=\s*[:=]))"#
     private static let ownerLabel = try! NSRegularExpression(pattern:
-        #"^\s*(?:[\w.-]+[ _-]+){0,2}\#(fieldName)\s+for\s+[\w.-]{1,32}\s*[:=]?\s*$"#, options: [.caseInsensitive])
+        #"^\s*(?:[\w.-]+[ _-]+){0,2}\#(ownedField)\#(qualifier)\s*[:=]?\s*$"#, options: [.caseInsensitive])
     func hasOwnerLabel(_ line: String) -> Bool {
-        line.utf8.count <= 128 && line.localizedCaseInsensitiveContains(" for ") &&
+        line.utf8.count <= 128 && line.localizedCaseInsensitiveContains(" for") &&
             Self.ownerLabel.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
+    // A bare name without a delimiter is ambiguous. Only accept an
+    // additional word after a display name if it has credential structure.
+    private static let namedCode = try! NSRegularExpression(pattern:
+        #"^\s*\#(codeName)\s+for\s+\#(displayName)\s+([\w.+/-]{6,}(?:\s+[\w.+/-]{2,}){0,3})$"#, options: [.caseInsensitive])
+
+    // OCR can read parentheses as braces or vertical strokes. A mail
+    // address in a field heading can be distinguished from the value
+    // only when separate rows confirm the value column.
+    private static let annotatedField = try! NSRegularExpression(pattern:
+        #"^\s*(?:(?:client|access|app|user|mail)\s+)?\#(ownedField)(?:\s+[({\[Il|]?[\w. +\-]{1,32}@[a-z0-9. -]{1,48}\.\s*[a-z]{2,16}[\]})Il|]?|\s*[-–—]\s+[\w.\-]{1,24}(?:\s+\d{1,4})?)\s*$"#, options: [.caseInsensitive])
+    func isAnnotatedField(_ line: String) -> Bool {
+        line.utf8.count <= 128 && line.contains(where: { "@-–—".contains($0) }) &&
+            Self.annotatedField.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
+
+    private static let bracketedAddress = try! NSRegularExpression(pattern:
+        #"[(\[{][\p{L}\d. +\-]{1,32}@[a-zA-Z0-9.-]{1,48}\.\s*[a-zA-Z]{2,16}[\]})Il|]$"#)
+    func hasBracketedAddress(_ line: String) -> Bool {
+        guard let token = Self.bracketedAddress.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let range = Range(token.range, in: line) else { return false }
+        return !ocrRanges(in: String(line[range]), hidesPersonalInfo: false).endsInCredential
     }
 
     // A quote inside an unquoted value is payload. Only a matching pair
     // followed by a real delimiter can close a quoted value.
     private static let field = try! NSRegularExpression(pattern: #"""
-        \#(fieldName)(?:\s+for\s+[\w.-]{1,32}(?=\s*[:=]))?(?!\s+(?:count|limit|budget|usage|length|type|policy|strength)\b)(?:[\x20_-]?(?:key|id|base))?["']?(?:\s*\])?
+        (?:(?-x:\#(ownedField)\#(qualifier))(?=\s*[:=])|\#(fieldName))(?!\s+(?:count|limit|budget|usage|length|type|policy|strength)\b)(?:[\x20_-]?(?:key|id|base))?["']?(?:\s*\])?
         (?:\s*(?:[:=]|\.\.|'\.|\.')\s*|\s+(?:is\s+)?)
         (?:
           (?:"((?:[^"\\]|\\.)+)" | '((?:[^'\\]|\\.)+)')(?=$|\s|[,;}\]])
@@ -383,6 +409,12 @@ struct SensitiveTextDetector {
     /// A plain space after a label needs a token shape, unlike a quoted assignment.
     func preciseValues(in line: String) -> [Range<String.Index>] {
         var result = explicitValues(in: line)
+        if line.localizedCaseInsensitiveContains(" for "), let r = captures([Self.namedCode], in: line).first {
+            let word = line[r].prefix { !$0.isWhitespace }
+            if word.contains(where: \.isNumber) || word.dropFirst().contains(where: \.isUppercase) {
+                result.append(r)
+            }
+        }
         result += captures(Self.delimited, in: line).map { Self.extended($0, in: line) }
         var cursor = line.startIndex
         while cursor < line.endIndex,
@@ -398,6 +430,16 @@ struct SensitiveTextDetector {
             }) { continue }
             let head = line[field.lowerBound..<value.lowerBound]
             if line[value].lowercased() == "for", hasOwnerLabel(line) { continue }
+            // A word ending in an assignment operator may be the
+            // remainder of a variable name split by OCR. Preserve the
+            // broad match rather than dropping the following payload.
+            if line[value].last == "=", !head.contains(where: { ":=".contains($0) }),
+               line[value.upperBound...].contains(where: { !$0.isWhitespace }),
+               let broad = localizedOCRRanges(in: line, hidesPersonalInfo: false).ranges.first(where: { $0.overlaps(value) }),
+               broad.upperBound > value.upperBound {
+                result.append(value.lowerBound..<broad.upperBound)
+                continue
+            }
             var end = value.upperBound
             if match.range(at: 4).location != NSNotFound {
                 end = Self.extended(value, in: line).upperBound
@@ -418,7 +460,7 @@ struct SensitiveTextDetector {
                 }
                 // A plain passphrase in an unquoted assignment may comprise
                 // several words. Defer to structural delimiters for its end.
-                let passphrase = head.range(of: #"(?i)(?:pass(?:\s*word|wd|phrase)?|pwd)\s*[:=]"#,
+                let passphrase = head.localizedCaseInsensitiveContains(" for") || head.range(of: #"(?i)(?:pass(?:\s*word|wd|phrase)?|pwd)\s*[:=]"#,
                                             options: .regularExpression) != nil
                 if (head.contains("=") || passphrase), end < line.endIndex,
                    !line[end...].hasPrefix(" ("),

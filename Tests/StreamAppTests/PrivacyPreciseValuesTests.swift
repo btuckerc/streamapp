@@ -115,6 +115,41 @@ struct PrivacyPreciseValuesTests {
         }
     }
 
+    @Test func separatesNamedCredentialsFromCompleteAssignments() {
+        for (text, expected) in [
+            ("Password for Robin Green: morning sun 58", "morning sun 58"),
+            ("Recovery code for Sam Wood: 3951-7195", "3951-7195"),
+            ("Backup code for Morgan Case 8921-9354", "8921-9354"),
+            ("Password: for Robin Green", "for Robin Green"),
+            ("PASSWoRD = (office3@example.net)", "(office3@example.net)")
+        ] {
+            #expect(detector.preciseValues(in: text).map { String(text[$0]) } == [expected])
+        }
+        #expect(detector.hasOwnerLabel("Recovery code for Alex Waters"))
+        #expect(detector.isAnnotatedField("Client secret (tech37@example.net)"))
+        #expect(detector.hasBracketedAddress("Client secret (tech37@example.net)"))
+        #expect(!detector.hasBracketedAddress("Password - summer2026"))
+        #expect(!detector.isAnnotatedField("Password: (tech37@example.net)"))
+    }
+
+    @Test func annotationNeedsIndependentValuesAndRespectsPersonalInformation() {
+        func pair(_ y: CGFloat, canReplace: Bool) -> [PrivacyScanner.OCRRecord] {
+            var name = PrivacyScanner.OCRLine(box: CGRect(x: 0.05, y: y, width: 0.36, height: 0.03))
+            name.annotated = true
+            var payload = PrivacyScanner.OCRLine(box: CGRect(x: 0.6, y: y, width: 0.18, height: 0.03))
+            payload.plausibleValue = true
+            return [.init(line: name, matches: [name.box], replaceableHeading: canReplace),
+                    .init(line: payload, matches: [])]
+        }
+        let heading = CGPoint(x: 0.2, y: 0.41), value = CGPoint(x: 0.7, y: 0.41)
+        let first = pair(0.4, canReplace: true)
+        #expect(PrivacyScanner.redactions(first, aspect: 1).contains { $0.contains(heading) })
+        let masks = PrivacyScanner.redactions(first + pair(0.5, canReplace: false), aspect: 1)
+        #expect(masks.contains { $0.contains(value) })
+        #expect(!masks.contains { $0.contains(heading) })
+        #expect(masks.contains { $0.contains(CGPoint(x: 0.2, y: 0.51)) })
+    }
+
     @Test func skipsNonCredentialCountersAndProse() {
         for line in ["Order number 345678", "status code: 401", "ssh -p 2200 server", "mysql -P 3306",
                      "token count: 430", "users: 12 | max_tokens: 8192 | set new password",

@@ -11,6 +11,7 @@ extension PrivacyScanner {
         var line: OCRLine
         /// Matched sensitive ranges in this observation alone.
         var matches: [CGRect]
+        var replaceableHeading = false
         var neighbors: [Neighbors] = []
         /// Everything this record places.
         var extent: CGRect {
@@ -162,6 +163,12 @@ extension PrivacyScanner {
             }
             if !code.value, let leading = detector.codeValueRange(in: text) {
                 record.line.leadingCode = bounds(leading)
+            }
+            if needsCheck, detector.isAnnotatedField(text) {
+                record.line.annotated = true
+                // Only the field heuristic can be overridden. An account
+                // address remains sensitive in personal-information mode.
+                record.replaceableHeading = !hidesPersonalInfo && detector.hasBracketedAddress(text)
             }
             let exact = needsCheck ? detector.preciseValues(in: text) : []
             record.line.hasValue = exact.first.map { $0.lowerBound != text.startIndex } ?? false
@@ -358,7 +365,8 @@ extension PrivacyScanner {
     /// Context over the whole image's records, then row merging. `aspect` is buffer height / width.
     static func redactions(_ records: [OCRRecord], aspect: CGFloat) -> [CGRect] {
         let lines = records.map(\.line)
-        let context = contextualRedactions(lines, aspect: aspect)
+        var annotations = Set<Int>()
+        let context = contextualRedactions(lines, aspect: aspect, annotations: &annotations)
         let tails = wrapTails(lines, context: context).map(\.rect)
         var neighbors = records.flatMap(\.neighbors)
         for line in lines where line.readableLabel {
@@ -366,7 +374,10 @@ extension PrivacyScanner {
                 neighbors.append(Neighbors(value: CGRect(x: l.maxX, y: l.minY, width: 0, height: l.height), left: l.maxX))
             }
         }
-        return mergeRows(records.flatMap(\.matches) + context + tails, aspect: aspect, neighbors: neighbors)
+        let matches = records.indices.flatMap { i -> [CGRect] in
+            annotations.contains(i) && records[i].replaceableHeading ? [] : records[i].matches
+        }
+        return mergeRows(matches + context + tails, aspect: aspect, neighbors: neighbors)
     }
 
     /// Fast OCR joins text from adjacent windows into one observation. An observation crossing a
@@ -421,6 +432,7 @@ extension PrivacyScanner {
         var codeLabel = false
         var codeValue = false
         var leadingCode: CGRect?
+        var annotated = false
         var hasValue = false
         var plausibleValue = false
     }
@@ -439,7 +451,12 @@ extension PrivacyScanner {
     /// from the secret, label and continuation text itself, except that a private key's header, a line of
     /// capitals, reads as a low box and so reaches 1.3 text heights down instead of one, never from text of another window joined into the line.
     static func contextualRedactions(_ input: [OCRLine], aspect: CGFloat) -> [CGRect] {
-        guard input.contains(where: { $0.labelBox != nil || $0.codeLabel || $0.secret != nil || $0.endsInCredential }) else { return [] }
+        var annotations = Set<Int>()
+        return contextualRedactions(input, aspect: aspect, annotations: &annotations)
+    }
+
+    private static func contextualRedactions(_ input: [OCRLine], aspect: CGFloat, annotations: inout Set<Int>) -> [CGRect] {
+        guard input.contains(where: { $0.annotated || $0.labelBox != nil || $0.codeLabel || $0.secret != nil || $0.endsInCredential }) else { return [] }
         var lines = input
         var hidden: [CGRect] = []
         var labels: [CGRect] = []
@@ -541,6 +558,21 @@ extension PrivacyScanner {
             let unit = max(lines[i].box.height, lines[j].box.height) * aspect
             return abs(lines[a].box.minX - lines[b].box.minX) < unit &&
                 abs(lines[i].box.minX - lines[j].box.minX) < 1.5 * unit
+        }
+        // A decorated heading might itself look like an assigned
+        // credential. Require a repeated two-column form and a separate
+        // plausible value on each row before deciding what belongs to it.
+        let annotated = leftCells.filter { j, i in
+            lines[i].annotated && (lines[j].plausibleValue || lines[j].codeValue)
+                && !lines[j].startsNewField && lines[j].labelBox == nil
+                && lines[j].box.width >= 4 * lines[i].box.height * aspect
+        }
+        for (value, name) in annotated where annotated.keys.contains(where: {
+            $0 != value && paired($0, value) && sharesPane(lines[$0], lines[value])
+        }) {
+            annotations.insert(name)
+            hide(value, after: lines[value].box)
+            extendRow(value)
         }
         // Across a wide gutter require three aligned pairs, or two
         // independently token-shaped values with both columns aligned.
