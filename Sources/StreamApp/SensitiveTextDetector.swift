@@ -298,10 +298,19 @@ struct SensitiveTextDetector {
     }
 
     private static let fieldName = #"(?:(?:api|(?:secret[\x20_-])?access|signing|stream|private|secret|wireless|enc\s*ryption|restricted|host|recovery|setup|admin|pre[ _-]?shared|wi[ _-]?fi|deploy)[\x20_-]?\s*k(?:ey|w)|\#(credentialName)|passwo\s*[ritl]d|pas\s*swo\s*rd|sec\s*ret|\bpass(?=\s*[:=])|ses\s*sion[_-]?id|\bsid|passcode)"#
+    // A completed field label can include its owner. Do not reinterpret
+    // an assignment such as "password: for someone" as a field label.
+    private static let ownerLabel = try! NSRegularExpression(pattern:
+        #"^\s*(?:[\w.-]+[ _-]+){0,2}\#(fieldName)\s+for\s+[\w.-]{1,32}\s*[:=]?\s*$"#, options: [.caseInsensitive])
+    func hasOwnerLabel(_ line: String) -> Bool {
+        line.utf8.count <= 128 && line.localizedCaseInsensitiveContains(" for ") &&
+            Self.ownerLabel.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
+
     // A quote inside an unquoted value is payload. Only a matching pair
     // followed by a real delimiter can close a quoted value.
     private static let field = try! NSRegularExpression(pattern: #"""
-        \#(fieldName)(?!\s+(?:count|limit|budget|usage|length|type|policy|strength)\b)(?:[\x20_-]?(?:key|id|base))?["']?(?:\s*\])?
+        \#(fieldName)(?:\s+for\s+[\w.-]{1,32}(?=\s*[:=]))?(?!\s+(?:count|limit|budget|usage|length|type|policy|strength)\b)(?:[\x20_-]?(?:key|id|base))?["']?(?:\s*\])?
         (?:\s*(?:[:=]|\.\.|'\.|\.')\s*|\s+(?:is\s+)?)
         (?:
           (?:"((?:[^"\\]|\\.)+)" | '((?:[^'\\]|\\.)+)')(?=$|\s|[,;}\]])
@@ -388,6 +397,7 @@ struct SensitiveTextDetector {
                 $0.lowerBound == value.lowerBound && $0.upperBound >= value.upperBound
             }) { continue }
             let head = line[field.lowerBound..<value.lowerBound]
+            if line[value].lowercased() == "for", hasOwnerLabel(line) { continue }
             var end = value.upperBound
             if match.range(at: 4).location != NSNotFound {
                 end = Self.extended(value, in: line).upperBound
@@ -496,6 +506,7 @@ struct SensitiveTextDetector {
     /// splits words (`sec ret`) but prose must not merge; the returned range also takes in one more
     /// identifier-like word to the left so a split name (`OPENROUTER API KEY`) is hidden whole.
     func secretLabelRange(in line: String) -> Range<String.Index>? {
+        if hasOwnerLabel(line) { return line.startIndex..<line.endIndex }
         var words: [Range<String.Index>] = []
         var start: String.Index?
         for index in line.indices {

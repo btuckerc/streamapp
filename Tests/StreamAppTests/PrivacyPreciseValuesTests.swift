@@ -102,6 +102,19 @@ struct PrivacyPreciseValuesTests {
         }
     }
 
+    @Test func distinguishesTheOwnerFromTheCredential() {
+        for label in ["Password for volunteer42", "Access token for worker-id", "Mail password for billing"] {
+            #expect(detector.preciseValues(in: label).isEmpty)
+            #expect(detector.secretLabelRange(in: label) != nil)
+            #expect(PrivacyScanner.isReadableLabel(label[...]))
+        }
+        for (line, expected) in [("Password: for someone", "for someone"),
+                                 ("Password for staff: Spring33", "Spring33"),
+                                 ("password=for", "for")] {
+            #expect(detector.preciseValues(in: line).map { String(line[$0]) } == [expected])
+        }
+    }
+
     @Test func skipsNonCredentialCountersAndProse() {
         for line in ["Order number 345678", "status code: 401", "ssh -p 2200 server", "mysql -P 3306",
                      "token count: 430", "users: 12 | max_tokens: 8192 | set new password",

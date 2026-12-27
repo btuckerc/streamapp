@@ -136,6 +136,20 @@ struct PrivacyMotionTests {
         }
         return records
     }
+    @Test func detachedValuesDoNotPredictTailsInTheLabelColumn() {
+        let pane = CGRect(x: 0, y: 0, width: 1, height: 1)
+        var records: [PrivacyScanner.OCRRecord] = []
+        for y: CGFloat in [0.6, 0.64, 0.68] {
+            var name = PrivacyScanner.OCRLine(box: CGRect(x: 0.1, y: y, width: 0.15, height: 0.02))
+            name.pane = pane; name.advance = 0.01; name.labelBox = name.box; name.readableLabel = true
+            var value = PrivacyScanner.OCRLine(box: CGRect(x: 0.4, y: y, width: 0.12, height: 0.02))
+            value.pane = pane; value.advance = 0.01; value.plausibleValue = true
+            records.append(.init(line: name, matches: []))
+            records.append(.init(line: value, matches: []))
+        }
+        #expect(!PrivacyScanner.contextualRedactions(records.map(\.line), aspect: 1).isEmpty)
+        #expect(PrivacyScanner.wrapTails(records, aspect: 1).isEmpty)
+    }
     @Test func unreadWrapTailIsEightCellsOfTheNextRow() {
         let tails = PrivacyScanner.wrapTails(wrapRecords(next: nil), aspect: 1)
         #expect(tails.count == 1)

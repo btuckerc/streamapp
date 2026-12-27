@@ -30,6 +30,7 @@ extension PrivacyScanner {
     static func isReadableLabel(_ name: Substring) -> Bool {
         let trimmed = name.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'=:.")))
         guard !trimmed.contains(where: { "=:/@".contains($0) }) else { return false }
+        if SensitiveTextDetector().hasOwnerLabel(trimmed) { return true }
         let compact = trimmed.lowercased().filter { !$0.isWhitespace && !"_-".contains($0) }
         guard ["key", "keyid", "secret", "token", "password", "passwd", "pwd", "passphrase", "authorization"]
             .contains(where: { compact.hasSuffix($0) }) else { return false }
@@ -684,6 +685,16 @@ extension PrivacyScanner {
             let fresh = row.filter { $0.box.minX <= left + c }
             // A row read in full is not a tail: its own text decides it.
             if fresh.contains(where: { $0.readableLabel || $0.hasValue || $0.rawStartCouldContinue == false || $0.box.width > 8 * c }) { continue }
+            // In a form, a standalone value aligned beside a repeated
+            // label column does not imply an unread wrap in that column.
+            // Keep actual continuations and inline credentials eligible.
+            if fresh.isEmpty, !line.endsInCredential, line.box.minX > left + 8 * c {
+                let labels = same.filter {
+                    $0.readableLabel && abs($0.box.minX - left) <= c && $0.box.maxX + 2 * c < line.box.minX
+                }
+                if labels.contains(where: { abs($0.box.midY - line.box.midY) < line.box.height / 2 }),
+                   labels.contains(where: { abs($0.box.midY - line.box.midY) > line.box.height }) { continue }
+            }
             // The whole row pitch: OCR boxes sit a pixel or two off the glyph cells.
             var tail = CGRect(x: left, y: nextY - pitch / 2, width: 8 * c, height: pitch).intersection(pane)
             if let ink = fresh.first(where: { $0.rawStartCouldContinue == true && $0.box.width <= 8 * c }) {
