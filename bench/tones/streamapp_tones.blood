@@ -6,7 +6,18 @@ pub fn masked(data: [u8], idx: [u64], mut sums: [u64]) -> u64 {
     for j in 0..idx.len { if idx[j] >= 2304 { return 0 } }
     for i in 0..sums.len {
         let total = 0u64
-        for j in 0..idx.len { total += data[i * 2304 + idx[j]].to_u64() }
+        let base = i * 2304
+        let j = 0u64
+        while j + 4 <= idx.len {
+            let a = data[base + idx[j]].to_u64() + data[base + idx[j + 1]].to_u64()
+            let b = data[base + idx[j + 2]].to_u64() + data[base + idx[j + 3]].to_u64()
+            total += a + b
+            j += 4
+        }
+        while j < idx.len {
+            total += data[base + idx[j]].to_u64()
+            j += 1
+        }
         sums[i] = total
     }
     sums.len
@@ -25,7 +36,14 @@ pub fn windows(samples: [i16], coefficient: f64, mut output: [f64]) -> u64 {
         let first = i * width
         let end = first + 4 * width
         let cursor = first
-        while cursor < end && samples[cursor] == 0 { cursor += 1 }
+        // Check eight samples per branch. Four complete windows contain
+        // exactly 48 such groups. OR cannot cancel opposite signs.
+        while cursor < end {
+            let lo = samples[cursor] | samples[cursor + 1] | samples[cursor + 2] | samples[cursor + 3]
+            let hi = samples[cursor + 4] | samples[cursor + 5] | samples[cursor + 6] | samples[cursor + 7]
+            if (lo | hi) != 0 { break }
+            cursor += 8
+        }
         if cursor == end {
             for j in 0..4 { output[i + j] = 0.0f64 }
             i += 4

@@ -42,3 +42,31 @@ def masked_means(frames, cells):
     if written != len(sums):
         return None
     return [total / len(indices) for total in sums[:]]
+
+
+def packed_means(frames, cells):
+    """Read runs of selected bytes directly from long, contiguous gray captures."""
+    if (type(frames) is not GrayFrames or type(frames.raw) is not bytes or frames.stride != 2304
+            or len(frames) < 128 or type(cells) not in (list, tuple, range) or not cells):
+        return None
+
+    # Build one frame layout. B reads a luminance value, x skips padding.
+    # Non-increasing and nonstandard indices retain normal Python indexing.
+    import struct
+    layout = []
+    pos = run = 0
+    for index in cells:
+        if type(index) is not int or not pos <= index < frames.stride:
+            return None
+        if index > pos:
+            if run:
+                layout.append(f'{run}B')
+            layout.append(f'{index - pos}x')
+            run = 0
+        run += 1
+        pos = index + 1
+    layout.append(f'{run}B{frames.stride - pos}x')
+    unpack = struct.Struct(''.join(layout)).iter_unpack
+    complete = memoryview(frames.raw)[:len(frames) * frames.stride]
+    count = len(cells)
+    return [sum(values) / count for values in unpack(complete)]

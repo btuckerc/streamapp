@@ -4,7 +4,7 @@
 - `av_offset(path, stimulus)`: tone-burst onset minus dark→light video transition, per flip.
 - Stimulus helpers used by bench/rtmp.py for glass→receiver latency.
 """
-import array, json, math, shutil, statistics, subprocess, time
+import array, json, math, shutil, statistics, subprocess, tempfile, time
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Sequence
@@ -13,14 +13,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .tones import cadence, window_powers
-    from .tones.masked import GrayFrames, masked_means
+    from .tones import cadence, pcm_window_powers, window_powers
+    from .tones.masked import GrayFrames, masked_means, packed_means
 else:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from tones import cadence, window_powers
-        from tones.masked import GrayFrames, masked_means
+        from tones import cadence, pcm_window_powers, window_powers
+        from tones.masked import GrayFrames, masked_means, packed_means
     finally:
         sys.path.pop(0)
 
@@ -144,8 +144,11 @@ def mask(header: dict, width: int, height: int) -> list[int]:
     cx, cy = ox + (x + w / 2) * scale, oy + (y + h / 2) * scale
     half = 0.3 * w * scale
     gx, gy = GRID_W / width, GRID_H / height
-    cells = [r * GRID_W + c for r in range(GRID_H) for c in range(GRID_W)
-             if abs((c + 0.5) / gx - cx) <= half and abs((r + 0.5) / gy - cy) <= half]
+    # Horizontal membership is identical on every row. Keep centre
+    # comparisons in display coordinates, including cells on the boundary.
+    columns = [c for c in range(GRID_W) if abs((c + 0.5) / gx - cx) <= half]
+    cells = [r * GRID_W + c for r in range(GRID_H)
+             if columns and abs((r + 0.5) / gy - cy) <= half for c in columns]
     if not cells: raise ValueError('stimulus square maps to no grid cells')
     return cells
 
@@ -153,6 +156,8 @@ def mask(header: dict, width: int, height: int) -> list[int]:
 def levels(frames: Sequence[bytes], cells: list[int]) -> tuple[list[float], float | None]:
     """Mean masked luminance per frame and the light/dark threshold (None if the square is not visible)."""
     means = masked_means(frames, cells)
+    if means is None:
+        means = packed_means(frames, cells)
     if means is None:
         if type(cells) not in (list, tuple, range) or not cells:
             # Keep lazy iteration and errors for empty or nonstandard masks.
@@ -169,33 +174,51 @@ def levels(frames: Sequence[bytes], cells: list[int]) -> tuple[list[float], floa
     return means, ((low + high) / 2 if high - low >= 60 else None)
 
 
+def _decode(command):
+    # With a single pipe, subprocess can read stdout directly instead of
+    # retaining all the chunks while joining them. Only diagnostics go to
+    # the temporary file, so a verbose decoder cannot block on stderr.
+    try:
+        errors = tempfile.TemporaryFile()
+    except OSError:
+        return subprocess.run(command, capture_output=True, check=True).stdout
+    with errors:
+        try:
+            return subprocess.run(command, stdout=subprocess.PIPE, stderr=errors, check=True).stdout
+        except subprocess.CalledProcessError as exc:
+            errors.seek(0)
+            exc.stderr = errors.read()
+            raise
+
+
 def decode_gray(path: Path) -> GrayFrames:
-    raw = subprocess.run([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
-                          '-vf', f'scale={GRID_W}:{GRID_H}:flags=area,format=gray', '-f', 'rawvideo', '-'],
-                         capture_output=True, check=True).stdout
+    raw = _decode([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
+                   '-vf', f'scale={GRID_W}:{GRID_H}:flags=area,format=gray', '-f', 'rawvideo', '-'])
     return GrayFrames(raw, GRID_W * GRID_H)
 
 
-def tone_onsets(samples: array.array, rate: int = 48_000) -> list[float]:
-    """Onset times (s from first sample) of 2 kHz bursts, from a Goertzel power envelope."""
+def tone_onsets(samples: array.array | bytes, rate: int = 48_000, *, raw_pcm: bool = False) -> list[float]:
+    """2 kHz burst times in seconds. raw_pcm selects FFmpeg's signed 16-bit bytes."""
     coeff = 2 * math.cos(2 * math.pi * 2000 / rate)
-    power = window_powers(samples, coeff, TONE_WINDOW)
+    power = (pcm_window_powers(samples, coeff) if raw_pcm
+             else window_powers(samples, coeff, TONE_WINDOW))
     if not power: return []
     peak = max(power)
     if peak <= 1e3: return []
-    floor = statistics.median(power)
+    # A strict majority of zero windows fixes both middle ranks at zero.
+    mostly_silent = power[0] == 0.0 and power.count(0.0) > len(power) // 2
+    floor = 0.0 if mostly_silent else statistics.median(power)
     if peak <= floor * 100: return []
     threshold = max(peak * 0.02, floor * 20)
-    onsets, i = [], 0
-    while i < len(power):
-        if power[i] < threshold: i += 1; continue
-        j = i
+    onsets, j = [], 0
+    for i, value in enumerate(power):
+        if value < threshold or i < j: continue
+        j = i + 1
         while j < len(power) and power[j] >= threshold: j += 1
         group = range(i, j)
         total = sum(power[k] for k in group)
         centre = sum((k + 0.5) * power[k] for k in group) / total * TONE_WINDOW / rate
         onsets.append(centre - 0.005)  # 10 ms Hann burst: its energy centroid is 5 ms after onset
-        i = j
     return onsets
 
 
@@ -218,11 +241,10 @@ def capture_offset(capture: Capture, header: dict,
     means, threshold = measured
     if threshold is None: return {'error': 'stimulus square not visible in video'}
     rises = [times[i] for i in range(1, min(len(times), len(means))) if means[i - 1] < threshold <= means[i]]
-    pcm = subprocess.run([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-ac', '1', '-ar', '48000',
-                          '-f', 's16le', '-'], capture_output=True, check=True).stdout
-    samples = array.array('h'); samples.frombytes(pcm[:len(pcm) // 2 * 2])
+    pcm = _decode([FFMPEG, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-ac', '1', '-ar', '48000',
+                   '-f', 's16le', '-'])
     start = float(audio.get('start_time') or 0)
-    onsets = [start + t for t in tone_onsets(samples)]
+    onsets = [start + t for t in tone_onsets(pcm, raw_pcm=True)]
     result = {'video_flips': len(rises), 'tone_bursts': len(onsets)}
     if len(onsets) > len(rises) * 1.5 + 2:  # other 2 kHz content (e.g. background playback) makes pairing meaningless
         return {**result, 'error': 'captured audio has 2 kHz bursts that the stimulus did not play'}

@@ -188,6 +188,7 @@ class Receiver:
             return {'error': f'decoded {len(frames)} frames but received {len(ordered)}'}
         header, events = parsed_stimulus if parsed_stimulus is not None else media.stimulus_log(stimulus)
         means, threshold = media.levels(frames, media.mask(header, info['video']['width'], info['video']['height']))
+        del frames  # Release the raw video before decoding audio.
         if threshold is None: return {'error': 'stimulus square not visible in received stream'}
         latencies, missed = [], 0
         first, last = ordered[0]['arrival_ns'] + 1_000_000_000, ordered[-1]['arrival_ns'] - 1_000_000_000

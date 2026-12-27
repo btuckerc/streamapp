@@ -102,6 +102,33 @@ class ToneTests(unittest.TestCase):
             self.assertEqual(tones.window_powers(samples, coeff, 96),
                              tones.window_powers(list(samples), coeff, 96))
 
+    def test_pcm_bytes_cover_odd_tails_block_edges_and_fallbacks(self):
+        coeff = 2 * math.cos(math.tau / 24)
+        rng = random.Random(298)
+        lib = Mock()
+        lib.blood_thread_enter.return_value = 0
+        lib.streamapp_windows_v1.return_value = 0
+        for n in (0, 1, 95, 96, 97, 383, 384, 385, 6143, 6144, 6145, 12500):
+            for raw in (bytes(n * 2), rng.randbytes(n * 2)):
+                samples = array.array('h', raw)
+                with patch.object(tones, '_library', None):
+                    expected = tones.window_powers(samples, coeff, 96)
+                    onsets = media.tone_onsets(samples)
+                for backend in (None, lib, LIB):
+                    with patch.object(tones, '_library', backend):
+                        for pcm in (raw, raw + b'X'):
+                            self.assertEqual(tones.pcm_window_powers(pcm, coeff), expected)
+                            self.assertEqual(media.tone_onsets(pcm, raw_pcm=True), onsets)
+        lib.streamapp_windows_v1.assert_called()
+
+    def test_every_lane_breaks_silence(self):
+        coefficient = 1.9
+        for i in range(384):
+            samples = array.array('h', [0]) * 384
+            samples[i] = -32768 if i % 2 else 32767
+            expected = tones.window_powers(list(samples), coefficient, 96)
+            self.assertEqual(tones.pcm_window_powers(samples.tobytes(), coefficient), expected)
+
     def test_silent_windows_with_nonfinite_coefficient(self):
         samples = array.array('h', [0]) * 384
         for coefficient in (math.nan, math.inf, -math.inf):

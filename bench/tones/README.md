@@ -56,8 +56,11 @@ It returns four on success, writing three powers and the compensated sum
 of squares in one pass. Python normalizes the results. If unavailable or
 invalid, verification uses the separate tone and RMS paths above.
 
-For audio, only native-endian Python arrays of signed 16-bit shorts or 32-bit floats
-take the native path. Keep samples unchanged during calls. Missing libraries,
+For audio, native-endian Python arrays of signed 16-bit shorts or 32-bit floats
+can use the native path. The capture analyzer also lends aligned, immutable
+FFmpeg PCM bytes directly to the 16-bit kernel. It ignores any trailing
+partial sample or window. The Python fallback converts up to 64 windows
+at a time and skips silent blocks. Keep samples unchanged during calls. Missing libraries,
 missing exports, failed thread entry, incorrect result counts and nonfinite
 powers fall back to Python. Loading a shared library executes native code.
 The wrapper cannot protect against a broken ABI behind matching symbol names.
@@ -66,6 +69,13 @@ For brightness, `streamapp_masked_v1` accepts three pointer and u64 length
 pairs for contiguous grayscale bytes, u64 cell indices and u64 output sums.
 Each complete 64 × 36 frame contributes one sum. Python computes the means
 and threshold. Ordinary frame lists and older libraries use the Python path.
+For at least 128 complete contiguous frames and an increasing mask, Python
+reads the selected pixels directly with one reusable struct layout.
+
+Capture analysis reads each FFmpeg output through a single pipe. Only
+decoder diagnostics use a temporary file, with ordinary two-pipe capture
+if that file cannot be created. The receiver releases the decoded grayscale
+frames before decoding audio. An invisible stimulus still skips audio.
 
 On Linux x86-64 with Python 3.13.17 the library was 79,896 bytes. Nine
 interleaved trials gave median CPU times of 62.54 ms in Python and 6.85 ms

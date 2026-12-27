@@ -36,7 +36,12 @@ def _calculate(samples, coefficient, windows):
     import ctypes as c
     # Pin the input while ctypes releases the GIL. The output is private.
     source = c.c_char.from_buffer(samples)
-    count = len(samples) // 96 if windows else 1
+    return _run(lib, c.byref(source), len(samples), coefficient, windows)
+
+
+def _run(lib, source, size, coefficient, windows):
+    import ctypes as c
+    count = size // 96 if windows else 1
     if not count:
         return []
     output = (c.c_double * count)()
@@ -44,7 +49,7 @@ def _calculate(samples, coefficient, windows):
     if lib.blood_thread_enter() != 0:
         return None
     try:
-        written = fn(c.byref(source), len(samples), coefficient, output, count)
+        written = fn(source, size, coefficient, output, count)
     finally:
         lib.blood_thread_leave()
     if written != count:
@@ -54,6 +59,39 @@ def _calculate(samples, coefficient, windows):
 
 
 _SILENCE = array.array('h', [0]) * 96
+_BLOCK_WINDOWS = 64
+_ZERO_BLOCK = bytes(2 * 96 * _BLOCK_WINDOWS)
+
+
+def pcm_window_powers(pcm: bytes, coefficient: float):
+    """Use complete 96-sample windows of FFmpeg's signed 16-bit output."""
+    size = len(pcm) // 2
+    if size < 96:
+        return []
+    lib = _library
+    finite = math.isfinite(coefficient)
+    if lib is not None and type(pcm) is bytes and finite:
+        import ctypes as c
+        # Borrow immutable bytes for the synchronous call. Embedded zeros
+        # are samples, not terminators. The ABI takes an explicit length.
+        source = c.c_char_p(pcm)
+        if c.cast(source, c.c_void_p).value % c.alignment(c.c_int16) == 0:
+            values = _run(lib, source, size, coefficient, True)
+            if values is not None:
+                return values
+
+    # Bound the Python conversion, and skip full blocks of digital silence.
+    view = memoryview(pcm)
+    power = []
+    end = size // 96 * 192
+    for start in range(0, end, len(_ZERO_BLOCK)):
+        if finite and pcm.startswith(_ZERO_BLOCK, start):
+            power.extend([0.0] * _BLOCK_WINDOWS)
+        else:
+            block = array.array('h')
+            block.frombytes(view[start:min(end, start + len(_ZERO_BLOCK))])
+            power.extend(_python_windows(block, coefficient, 96))
+    return power
 
 
 def window_powers(samples, coefficient, width):
@@ -61,6 +99,10 @@ def window_powers(samples, coefficient, width):
         values = _calculate(samples, coefficient, windows=True)
         if values is not None:
             return values
+    return _python_windows(samples, coefficient, width)
+
+
+def _python_windows(samples, coefficient, width):
     # The integer PCM recurrence starts from zero in every window. Only
     # take this shortcut when zero times the coefficient is exactly zero.
     skip_silence = (width == 96 and type(samples) is array.array and samples.typecode == 'h'

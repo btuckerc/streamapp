@@ -125,6 +125,40 @@ class MediaReuseTests(unittest.TestCase):
             r.latency(self.log, None)
             probe.assert_called_once_with(self.path, short=False)
 
+    def test_mask_includes_boundary_centres_in_row_order(self):
+        header = {'screen': {'w': 64, 'h': 36}, 'rect': [27, 13, 10, 10]}
+        # A six-cell square centred at (32, 18) in the 64 x 36 grid.
+        self.assertEqual(media.mask(header, 640, 360),
+                         [64 * r + c for r in range(15, 21) for c in range(29, 35)])
+        header['rect'] = [27.5, 13.5, 10, 10]
+        self.assertEqual(media.mask(header, 640, 360),
+                         [64 * r + c for r in range(15, 22) for c in range(29, 36)])
+        header['rect'] = [-100, -100, 1, 1]
+        with self.assertRaisesRegex(ValueError, 'no grid cells'):
+            media.mask(header, 640, 360)
+
+    def test_decoder_diagnostics_and_unavailable_temporary_directory(self):
+        command = [sys.executable, '-c',
+                   'import sys; sys.stderr.buffer.write(b"E" * 200000); '
+                   'sys.stdout.buffer.write(b"partial"); sys.exit(7)']
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable), patch.object(
+                    media.tempfile, 'TemporaryFile', wraps=tempfile.TemporaryFile,
+                    side_effect=OSError if unavailable else None):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    media._decode(command)
+                self.assertEqual(raised.exception.cmd, command)
+                self.assertEqual(raised.exception.returncode, 7)
+                self.assertEqual(raised.exception.stderr, b'E' * 200000)
+                self.assertEqual(raised.exception.output, b'partial')
+
+    def test_invisible_stimulus_skips_audio_decode(self):
+        capture = media.Capture(self.path, {'video': VIDEO, 'audio': AUDIO}, [0, 1])
+        with patch.object(media, '_decode') as decode:
+            self.assertEqual(media.capture_offset(capture, HEADER, ([90, 90], None)),
+                             {'error': 'stimulus square not visible in video'})
+            decode.assert_not_called()
+
     def test_error_order(self):
         self.log.unlink()
         with patch.object(media, 'probe_capture') as probe, patch.object(media, 'decode_gray', return_value=[]):

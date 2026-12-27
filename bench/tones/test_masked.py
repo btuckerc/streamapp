@@ -41,6 +41,17 @@ class MaskedTests(unittest.TestCase):
             if expected and hasattr(tones._library, 'streamapp_masked_v1'):
                 self.assertEqual(masked_means(frames, cells), reference[0])
 
+    def test_long_masks_keep_gaps_repeats_and_partial_frame_handling(self):
+        rng = random.Random(793)
+        raw = rng.randbytes(SIZE * 129 + 17)
+        frames = decode(raw)
+        for cells in ([0], [SIZE - 1], [0, 1, 2, 3, 4, 511, SIZE - 1],
+                      [7, 6, 5, 4], [3, 3, 3, 3, 3], range(40, 200, 3), [-1]):
+            expected = media.levels(list(frames), cells)
+            self.assertEqual(media.levels(frames, cells), expected)
+            with patch.object(tones, '_library', None):
+                self.assertEqual(media.levels(frames, cells), expected)
+
     def test_threshold(self):
         for value, threshold in ((59, None), (60, 30), (255, 127.5)):
             frames = decode(bytes(SIZE) + bytes([value]) * SIZE + bytes(SIZE - 1))
