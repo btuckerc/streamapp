@@ -2,9 +2,10 @@ import Foundation
 
 struct SensitiveTextDetector {
     // Token counters and tokenizer settings often sit next to actual credentials.
-    // Only rule out exact metadata suffixes. A following "_KEY", for instance,
-    // still needs the normal checks, and a token-shaped value matches on its own.
-    private static let credentialName = #"(?:api[_-]?key|secret|token(?!s["']?\s*[:=]\s*[0-9]+(?:\s|[,;}]|$))(?!(?:izer|ization|s?[_-]?(?:count|limit|budget|usage|length|type))(?=["']?\s*[:=]|$))|password(?![_-]?(?:strength|policy|length)(?=["']?\s*[:=]|$))|passwd|pwd|passphrase|(?<=[_-])pass\b|(?:access|private|stream|signing)[_-]?key)"#
+    // OCR can split COUNT or read its last two glyphs as two or three
+    // letters. Exempt those variants only for a complete numeric counter.
+    private static let countSuffix = #"s?[_-]?cou[nmhp][tf]{1,2}"#
+    private static let credentialName = #"(?:api[_-]?key|secret|token(?!s["']?\s*[:=]\s*[0-9]+(?:\s|[,;}|]|$))(?!\#(countSuffix)["']?\s*[:=]\s*[0-9]+(?:\s|[,;}|]|$))(?!(?:izer|ization|s?[_-]?(?:count|limit|budget|usage|length|type))(?=["']?\s*[:=]|$))|password(?![_-]?(?:strength|policy|length)(?=["']?\s*[:=]|$))|passwd|pwd|passphrase|(?<=[_-])pass\b|(?:access|private|stream|signing)[_-]?key)"#
     private static let privateKeyHeader = "BEGIN ?(?:RSA|EC|OPENSSH|DSA|PGP)? ?PRIVATE ?KEY"
     private static let credentials: [NSRegularExpression] = [
         try! NSRegularExpression(pattern: #"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]+PRIVATE KEY(?: BLOCK)?-----)?"#, options: [.caseInsensitive]),
@@ -42,7 +43,7 @@ struct SensitiveTextDetector {
         try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Za-z0-9_.-]*\#(credentialName)[A-Za-z0-9_.-]*(?:["']?\s*[:=]\s*["']?[^\s,;"']+|\s*-\s*(?=[A-Za-z0-9_+/]*\d)[A-Za-z0-9_+/]{8,})"#, options: [.caseInsensitive]),
     ]
     private static let tokenBudget = try! NSRegularExpression(pattern:
-        #"\b(?:min|max|input|output|total|used|remaining|prompt|completion)[_ -]?tokens["']?\s*[:=]\s*[0-9]+(?=\s|[,;}]|$)"#, options: [.caseInsensitive])
+        #"\b(?:(?:min|max|input|output|total|used|remaining|prompt|completion)[_ -]?tokens|tokens?[_ -]?cou[nmhp][tf]{1,2})["']?\s*[:=]\s*[0-9]+(?=\s|[,;}]|$)"#, options: [.caseInsensitive])
     private static let digestLabel = try! NSRegularExpression(pattern: #"\b(?:sh[a3](?:1|224|256|384|512)|md5)[:= ]+$"#, options: [.caseInsensitive])
     private static let logTimestamp = try! NSRegularExpression(pattern:
         #"^(?:19|20)\d{2}-(?:0[1-9]|1[012])-(?:[012]\d|3[01]) [012]\d(?=:[0-5]\d:[0-5]\d)"#)
@@ -53,8 +54,11 @@ struct SensitiveTextDetector {
         try! NSRegularExpression(pattern: #"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"#)
     ]
     private static let entropyPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9])"#)
-    /// A label such as `aws_secret_access_key =` or `"client_secret":` with no value. Fast OCR
-    /// returns the value beside it as a separate observation.
+    // A detached uppercase environment-variable suffix loses the "_" from
+    // DB_PASS when Vision emits it as two words. Require an identifier prefix.
+    private static let detachedSuffix = try! NSRegularExpression(pattern:
+        #"(?:\b[A-Z][A-Z0-9_]+ PASS|\b(?i:(?:access[_ -]?key|token|api[_ -]?key) ID|(?:recovery|wireless|encryption|restricted|setup|host|wi[- ]?fi)[_ -]?key))["']?[:=]?$"#)
+    // Fast OCR returns the value beside an assignment label as a separate observation.
     private static let labelPattern = try! NSRegularExpression(pattern: #"\#(credentialName)[A-Za-z0-9_.-]*["']?(?:[:=]|'\.|\.')?["']?$"#, options: [.caseInsensitive])
 
     /// How a key begins, when OCR broke up what follows it.
@@ -89,7 +93,7 @@ struct SensitiveTextDetector {
     private func credentialRanges(in line: String, includesEntropy: Bool) -> [Range<String.Index>] {
         matches(of: Self.credentials, in: line).map(\.range) + (includesEntropy ? Self.entropyRanges(in: line) : [])
     }
-    private func personalRanges(in line: String) -> [Range<String.Index>] {
+    func personalRanges(in line: String) -> [Range<String.Index>] {
         matches(of: Self.personal, in: line).compactMap { match in
             let text = String(line[match.range])
             if match.pattern == 1 {
@@ -142,7 +146,7 @@ struct SensitiveTextDetector {
         let compact = kept.map { token[$0] }
         var letters = kept.map(read(Self.asLetter))
         // Do not turn numeric usage counters into plausible mixed-case credentials.
-        if line.localizedCaseInsensitiveContains("tokens") {
+        if line.localizedCaseInsensitiveContains("token") {
             let budgets = Self.tokenBudget.matches(in: line, range: NSRange(line.startIndex..., in: line))
             for budget in budgets {
                 guard let range = Range(budget.range, in: line) else { continue }
@@ -237,36 +241,231 @@ struct SensitiveTextDetector {
         return (ranges, open)
     }
 
-    // A short numeric code is sensitive only with a credential label.
-    // The shape check also applies to values in separate table cells.
-    private static let codeName = #"(?:pin|otp|passcode|(?:2fa|mfa|verification|authentication|login|security|backup|recovery|one[- ]?time)[ _-]?code)"#
-    private static let codeShape = #"(?:[a-z0-9]{3,6}(?:-[a-z0-9]{3,6}){2,5}|[0-9]{3,4}[ -][0-9]{3,4}|[0-9]{4,8})"#
-    private static let codeLabel = try! NSRegularExpression(pattern: #"\b\#(codeName)\s*[:=.'’]*$"#, options: [.caseInsensitive])
-    private static let codeCell = try! NSRegularExpression(pattern: #"^\#(codeShape)$"#, options: [.caseInsensitive])
-    private static let explicit = [
-        try! NSRegularExpression(pattern: #"\b\#(codeName)[\s:=.'’]+(\#(codeShape))(?![a-z0-9-])"#, options: [.caseInsensitive]),
-        // --user takes user:password. Short -p is only meaningful in known tool contexts.
-        try! NSRegularExpression(pattern: #"(?<!\S)(?:--user|-u)[ =]+["']?[^\s:]+:([^\s]+)"#),
-        try! NSRegularExpression(pattern: #"\b(?:sqlcmd|mysql|mariadb|sshpass|az\s+login|docker\s+login)\b.{0,180}?\s-[pP]\s+((?!--)\S+)"#, options: [.caseInsensitive]),
-        try! NSRegularExpression(pattern: #"\bnet\s+use\s+(?:[a-z]:\s+)?\\\\\S+\s+([^/\s]\S*)"#, options: [.caseInsensitive])
+    // A code needs a purpose. Unqualified "code" also occurs in HTTP responses,
+    // receipts, programming tools and many other places where numbers are public.
+    private static let codeName = #"(?:p[i1l]\s*n|otp|puk|cvv|cvc|passcode|safe combination|one[- ]?time password|(?:2fa|mfa|verification|confirmation|authentication|login|sign[- ]?in|security|backup|recove[ri]y|one[- ]?time|access|invitation|authorization|unlock|entry|door|alarm|disarm|keypad|locker|lockbox|lock|password reset)[ _-]?code)"#
+    private static let codeShape = #"(?:[a-z0-9]{3,6}(?:\s*[-–]\s*[a-z0-9]{3,6}){1,7}|[0-9]{3,4}(?: [0-9]{3,4}){1,2}|[0-9]{4,8})"#
+    private static let codeLabel = try! NSRegularExpression(pattern: #"\b\#(codeName)(?:\s*\((?:cvv|cvc)\))?(?:\s+is)?\s*[:=.'’]*$"#, options: [.caseInsensitive])
+    private static let codeCell = try! NSRegularExpression(pattern: #"^\#(codeShape)(?=\s|$)"#, options: [.caseInsensitive])
+    private static let codes = [
+        // A code without a qualified label requires a sign-in or verification action.
+        try! NSRegularExpression(pattern: #"\b(?:verify|confirm|authorize|authenticate)\b[^.?!]{0,48}\b(?:with|using)\s+(?:this |the )?code[: ]+([0-9]{4,8})\b"#, options: [.caseInsensitive]),
+        // Lost hyphens between groups, or a recovery key written as hex.
+        try! NSRegularExpression(pattern: #"\b(?:backup|recove[ri]y)[ _-]?code[\s:=.'’]+((?-i:[A-Z0-9]{4}(?:\s+[A-Z0-9]{4}){2,7})|[a-f0-9]{24,64})(?!\w)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b\#(codeName)(?:\s+is)?[\s:=.'’]+(\#(codeShape))(?![a-z0-9-])"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(\#(codeShape))\s+(?:(?:as|is) (?:your |the )?\#(codeName)\b|to (?:finish |complete )?(?:sign(?:ing)?[ -]?in|log(?:ging)?[ -]?in|verify|authenticate)\b)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:verify|confirm|authenticate)\b.{0,48}?\b(?:enter|use|type)\s+(\#(codeShape))\b"#, options: [.caseInsensitive]),
     ]
+    private static let arguments = [
+        // Short flags have different meanings in different programs.
+        try! NSRegularExpression(pattern: #"(?<!\S)-[-_]?\s*u(?:se\s*r)?[ =]+["']?[^\s:]+?(?:\s+\w{1,2})?(?::|[.'][.'])\s*([^\s"']+)"#),
+        try! NSRegularExpression(pattern: #"\b(?:sqlc(?:m|th)d\b.{0,180}?\s-\s*(?-i:P)|(?:mysql|mariadb|sshpass|az\s+login|doc\s*ker\s+login|service-\s*principal)\b.{0,180}?\s-\s*(?-i:p)|redis-cli\b.{0,180}?\s-a)\s*["']?((?!--)[^\s"']+)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\bnet\s+use\s+(?:[a-z]:\s+)?(?:\\\\|XX)\S+\s+([^/\s]\S*)"#, options: [.caseInsensitive])
+    ]
+
+    /// A short code may share a cell with a countdown or action. This match
+    /// is only meaningful in conjunction with a separate label.
+    func codeValueRange(in line: String) -> Range<String.Index>? {
+        let full = NSRange(line.startIndex..., in: line)
+        return Self.codeCell.firstMatch(in: line, range: full).flatMap { Range($0.range, in: line) }
+    }
 
     func codeContext(_ line: String) -> (label: Bool, value: Bool) {
         let full = NSRange(line.startIndex..., in: line)
         let label = Self.codeLabel.firstMatch(in: line, range: full) != nil
-        let value = line.utf8.count <= 41 && Self.codeCell.firstMatch(in: line, range: full) != nil
+        let value = codeValueRange(in: line)?.upperBound == line.endIndex
         return (label, value)
     }
 
     func explicitValues(in line: String) -> [Range<String.Index>] {
+        captures(Self.codes, in: line) + captures(Self.arguments, in: line).map { value in
+            let head = line[..<value.lowerBound]
+            if let quote = head.lastIndex(where: { "\"'".contains($0) }),
+               !head[quote...].contains(where: \.isWhitespace),
+               let close = line[value.upperBound...].firstIndex(of: line[quote]) {
+                return value.lowerBound..<close
+            }
+            return Self.extended(value, in: line)
+        }
+    }
+
+    private func captures(_ rules: [NSRegularExpression], in line: String) -> [Range<String.Index>] {
         let full = NSRange(line.startIndex..., in: line)
-        return Self.explicit.flatMap { rule in
+        return rules.flatMap { rule in
             rule.matches(in: line, range: full).compactMap { Range($0.range(at: 1), in: line) }
         }
     }
 
+    private static let fieldName = #"(?:(?:api|(?:secret[\x20_-])?access|signing|stream|private|secret|wireless|enc\s*ryption|restricted|host|recovery|setup)[\x20_-]?\s*k(?:ey|w)|\#(credentialName)|passwo\s*[ritl]d|pas\s*swo\s*rd|sec\s*ret|\bpass(?=\s*[:=])|session[_-]?id|\bsid|passcode)"#
+    // A quote inside an unquoted value is payload. Only a matching pair
+    // followed by a real delimiter can close a quoted value.
+    private static let field = try! NSRegularExpression(pattern: #"""
+        \#(fieldName)(?!\s+(?:count|limit|budget|usage|length|type|policy|strength)\b)(?:[\x20_-]?(?:key|id|base))?["']?(?:\s*\])?
+        (?:\s*(?:[:=]|\.\.|'\.|\.')\s*|\s+(?:is\s+)?)
+        (?:
+          (?:"((?:[^"\\]|\\.)+)" | '((?:[^'\\]|\\.)+)')(?=$|\s|[,;}\]])
+          | ([a-z0-9]{4}(?:\x20[a-z0-9]{4}){3,7})(?!\w)
+          | ["']?\s*((?!--)[^\s"']\S*)
+        )
+        """#, options: [.caseInsensitive, .allowCommentsAndWhitespace])
+    private static let queryEnd = try! NSRegularExpression(pattern: #"&[\w.-]+="#)
+    private static let connectionEnd = try! NSRegularExpression(pattern: #";[\w ]+="#)
+    private static let delimited = [
+        // A damaged assignment operator may fuse the name to a quoted
+        // value. Require a machine identifier and a closed payload first.
+        try! NSRegularExpression(pattern: #"\b[A-Z][A-Z_ ]{1,32}(?:TOK[E3]|S[E3]CR[E3]|P[A4]SSW[O0])[A-Za-z0-9]{1,3}["']([A-Za-z0-9_+/. -]{16,})["']"#),
+        // Provider separators can become spaces, splitting both the prefix and payload.
+        try! NSRegularExpression(pattern: #"\b((?:[s5]\s*k-\s*[a-z]{1,4}\s*[a-z]?\s*-|gh[il][)J]\s+|whsec\s+|glpat-\s*)\s*[a-z0-9_+/-]{3,})"#, options: [.caseInsensitive]),
+        // Preserve usernames, hosts and the remainder of a connection string.
+        try! NSRegularExpression(pattern: #"(?::|[.'][.'])\s*(?://|[Iil|/]{2})[^\s/:@]*?(?::|[.'][.'])\s*([^\s/]+(?:\s+[^\s/@]+)*?)@(?=[\w\[])"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:authoriz[a3]tion\s*[:.'’]+\s*(?:basic|token|be[a3]\s*r\s*e\s*r)\s*|be[a3]\s*r\s*e\s*r\s+)([a-z0-9._~+/-]+[_=]*)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"((?:gh[pousr][_ ]|\b(?:github_pat_|glpat-|sk-|[s5r]k[_ ](?:live|test)[_ ]|whsec[_ ]|npm_|hf_|xox[abprs]-|A[Il]za|AKIA|ASIA|GOCSPX-))\s*[a-z0-9_+/-]{12,}(?:[\]&$!%][a-z0-9_+/-]+)*=*)"#, options: [.caseInsensitive])
+    ]
+
+    // OCR inserts spaces at underscores and around thin glyphs. Continue
+    // across fragments of a machine token but stop at a word of prose, another
+    // assignment or option. A single space alone is never evidence of a split.
+    private static func extended(_ value: Range<String.Index>, in line: String) -> Range<String.Index> {
+        var end = value.upperBound
+        while end < line.endIndex {
+            // Embedded punctuation can be a badly recognized glyph. Keep an
+            // adjacent machine fragment, but never cross JSON or shell syntax.
+            if "'!,]".contains(line[end]) {
+                let next = line.index(after: end)
+                let fragment = line[next...].prefix { $0.isLetter || $0.isNumber || "_-".contains($0) }
+                guard !fragment.isEmpty, fragment.contains(where: { $0.isUppercase || $0.isNumber }),
+                      line[fragment.endIndex...].first != "=" else { break }
+                end = fragment.endIndex
+                continue
+            }
+            guard line[end].isWhitespace else { break }
+            let start = line.index(after: end)
+            // An OCR word may end in a separate punctuation glyph. Attach
+            // the next piece only when there is a machine fragment after it.
+            if start < line.endIndex, "%$@+!*".contains(line[start]) {
+                let rest = line[line.index(after: start)...].drop(while: { $0.isWhitespace })
+                let next = rest.prefix { $0.isLetter || $0.isNumber || "_-".contains($0) }
+                if !next.isEmpty { end = next.endIndex; continue }
+            }
+            let word = line[start...].prefix { !$0.isWhitespace && !"\"',;".contains($0) }
+            guard !word.isEmpty, !word.hasPrefix("-"), !word.hasPrefix("("), !word.contains(":"),
+                  !word.dropLast(2).contains("="), !word.contains(".") || word.count == 2 && word.last == ".",
+                  word.contains(where: \.isNumber) || word.dropFirst().contains(where: \.isUppercase)
+                    || (word.count <= 2 && word.first?.isLetter == true)
+                    || (word.count >= 5 && word.allSatisfy(\.isHexDigit))
+                    || (["sk", "5k", "rk"].contains(line[value]) && (word == "test" || word == "live")) else { break }
+            end = word.endIndex
+        }
+        return value.lowerBound..<end
+    }
+
+    /// Only narrow an OCR match when both sides of the value have evidence.
+    /// A plain space after a label needs a token shape, unlike a quoted assignment.
+    func preciseValues(in line: String) -> [Range<String.Index>] {
+        var result = explicitValues(in: line)
+        result += captures(Self.delimited, in: line).map { Self.extended($0, in: line) }
+        var cursor = line.startIndex
+        while cursor < line.endIndex,
+              let match = Self.field.firstMatch(in: line, range: NSRange(cursor..., in: line)),
+              let matched = Range(match.range, in: line), matched.upperBound > cursor {
+            cursor = matched.upperBound
+            let field = matched
+            guard let value = (1...4).compactMap({ Range(match.range(at: $0), in: line) }).first else { continue }
+            // Numeric one-time passwords have explicit boundaries. A following
+            // instruction or control does not make them a passphrase.
+            if line[value].allSatisfy(\.isNumber), result.contains(where: {
+                $0.lowerBound == value.lowerBound && $0.upperBound >= value.upperBound
+            }) { continue }
+            let head = line[field.lowerBound..<value.lowerBound]
+            var end = value.upperBound
+            if match.range(at: 4).location != NSNotFound {
+                end = Self.extended(value, in: line).upperBound
+                // A missing closing quote leaves the whole argument open.
+                // Treat a mismatched closing quote as a boundary only at the
+                // end of an argument, as Vision confuses single and double.
+                if let opening = head.last(where: { !$0.isWhitespace }), "\"'".contains(opening),
+                   head.last == opening || head.contains(where: { ":=".contains($0) }) {
+                    let rest = line[value.lowerBound...]
+                    if let close = rest.firstIndex(where: { "\"'".contains($0) }),
+                       line[line.index(after: close)...].first?.isWhitespace != false {
+                        end = close
+                    } else {
+                        end = line.endIndex
+                    }
+                    result.append(value.lowerBound..<end)
+                    continue
+                }
+                // A plain passphrase in an unquoted assignment may comprise
+                // several words. Defer to structural delimiters for its end.
+                let passphrase = head.range(of: #"(?i)(?:pass(?:\s*word|wd|phrase)?|pwd)\s*[:=]"#,
+                                            options: .regularExpression) != nil
+                if (head.contains("=") || passphrase), end < line.endIndex,
+                   !line[end...].hasPrefix(" ("),
+                   !line[..<field.lowerBound].hasSuffix("--"),
+                   !line[..<field.lowerBound].contains("?"),
+                   !line[value].hasSuffix(";"),
+                   passphrase || line[value].allSatisfy(\.isLetter) || line[end...].contains(where: \.isNumber)
+                    || line[end...].dropFirst(2).contains(where: \.isUppercase) {
+                    let tail = NSRange(end..<line.endIndex, in: line)
+                    let split = Self.boundary.firstMatch(in: line, range: tail)
+                    if let split, let range = Range(split.range, in: line) {
+                        end = range.lowerBound
+                    } else if line[end...].first?.isWhitespace == true || line[end...].first == "'" {
+                        end = line.endIndex
+                    }
+                }
+                let context = line[..<field.lowerBound]
+                if context.contains("?") {
+                    // OCR can split a query value just before the next
+                    // attribute. Read up to a genuine query separator.
+                    let tail = line[value.lowerBound...]
+                    if let split = Self.queryEnd.firstMatch(in: line, range: NSRange(tail.startIndex..., in: line)),
+                       let sep = Range(split.range, in: line), sep.lowerBound > end,
+                       !line[end..<sep.lowerBound].contains(where: { "=;?\"".contains($0) }) {
+                        end = sep.lowerBound
+                    }
+                }
+                let token = line[value.lowerBound..<end]
+                if !head.contains(where: { ":=.".contains($0) }) {
+                    guard !token.contains(":"), !token.contains("=") || token.last == "=" else { continue }
+                    guard token.count >= 6, token.contains(where: \.isNumber)
+                        || (token.contains(where: \.isLowercase) && token.dropFirst().contains(where: \.isUppercase))
+                        || (token.count >= 12 && token.allSatisfy(\.isHexDigit)) else { continue }
+                }
+                // Keep punctuation in passwords and nested assignments in signed
+                // strings. Recognize delimiters only within their own syntax.
+                if token.last == ";" { end = line.index(before: end) }
+                let delimiter = context.contains("?") ? Self.queryEnd :
+                    context.contains(";") ? Self.connectionEnd : nil
+                if let split = delimiter?.firstMatch(in: line, range: NSRange(token.startIndex..<end, in: line)),
+                   let separator = Range(split.range, in: line) {
+                    // The first regex may consume the entire connection string.
+                    // Resume after the delimiter so later credentials are checked.
+                    end = separator.lowerBound
+                    cursor = min(cursor, line.index(after: end))
+                }
+            }
+            if value.lowerBound < end { result.append(value.lowerBound..<end) }
+        }
+        var merged: [Range<String.Index>] = []
+        for range in result.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let previous = merged.last, previous.upperBound >= range.lowerBound {
+                merged[merged.count - 1] = previous.lowerBound..<max(previous.upperBound, range.upperBound)
+            } else { merged.append(range) }
+        }
+        return merged
+    }
+
+    // Properties of credentials and settings toggles are not values. The
+    // whole observation must be accounted for, including any public scalar.
+    private static let metadata = try! NSRegularExpression(pattern:
+        #"(?i)^\s*(?:[\w.-]+[ _.-]+){0,3}(?:password|secret|token|bearer[ _-]+token)[ _.-]+(?:rotation|expiry|expiration|expires|ttl|t[h1i]l|lifetime|strength|validation|val\s+idation|length|policy|reminders?|scanning|toggle|visibility|usage|limit|count|budget)(?:[ .:'’=]+(?:[0-9]{1,7}|true|false|on|off|enabled|disabled|strong|weak|good))?\s*$"#)
+    func isMetadata(_ text: String) -> Bool {
+        Self.metadata.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
     private static let fieldStart = try! NSRegularExpression(pattern:
-        #"^\s*(?:#\s|//\s|--[A-Za-z]|-\s*[a-z]{3,}\b|["']?[A-Za-z_][\w.-]*["']?\s*[:=]\s*[^\s=])"#)
+        #"^\s*(?:#\s|//\s|--[A-Za-z]|-\s*[A-Za-z]{3,}(?=\s|=|$)|["']?[A-Za-z_][\w.-]*["']?\s*[:=]\s*[^\s=])"#)
 
     func startsNewField(_ line: String) -> Bool {
         Self.fieldStart.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
@@ -292,7 +491,9 @@ struct SensitiveTextDetector {
             words.removeLast()
         }
         let tail = words.suffix(2).map { line[$0] }.joined()
-        guard Self.labelPattern.firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) != nil else { return nil }
+        guard Self.labelPattern.firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)) != nil
+            || Self.detachedSuffix.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+            else { return nil }
         var first = words.count - min(2, words.count)
         if first > 0, line[words[first - 1]].allSatisfy({ $0.isLetter || $0.isNumber || "_.-".contains($0) }) { first -= 1 }
         return words[first].lowerBound..<words[words.count - 1].upperBound

@@ -11,18 +11,27 @@ extension PrivacyScanner {
         var line: OCRLine
         /// Matched sensitive ranges in this observation alone.
         var matches: [CGRect]
+        var neighbors: [Neighbors] = []
         /// Everything this record places.
         var extent: CGRect {
             ([line.labelBox, line.secret].compactMap { $0 } + line.continuations + matches).reduce(line.box) { $0.union($1) }
         }
     }
+    /// Visible text bordering a localized value. Clamp only padding, never
+    /// the value itself. Keep no recognized text in the incremental cache.
+    struct Neighbors {
+        var value: CGRect
+        var left: CGFloat?
+        var right: CGFloat?
+    }
+
     // Only leave a name visible when its ending is legible. The detector is
     // intentionally looser: a suffix may be a value with a missing operator.
     static func isReadableLabel(_ name: Substring) -> Bool {
         let trimmed = name.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'=:.")))
         guard !trimmed.contains(where: { "=:/@".contains($0) }) else { return false }
         let compact = trimmed.lowercased().filter { !$0.isWhitespace && !"_-".contains($0) }
-        guard ["key", "secret", "token", "password", "passwd", "pwd", "passphrase", "authorization"]
+        guard ["key", "keyid", "secret", "token", "password", "passwd", "pwd", "passphrase", "authorization"]
             .contains(where: { compact.hasSuffix($0) }) else { return false }
         if compact == "authorization" || compact == "proxyauthorization" { return true }
         return SensitiveTextDetector().secretLabelRange(in: compact) != nil
@@ -116,22 +125,55 @@ extension PrivacyScanner {
             }
             // Short lowercase phrases often belong to a separate neighboring
             // column. Keep close fragments and anything token-like eligible.
-            record.line.isProse = !couldContinue && text.contains(where: \.isWhitespace)
-                && text.allSatisfy { $0.isLowercase || $0.isWhitespace }
+            record.line.isProse = (text.contains(where: \.isWhitespace) || text.count >= 4 && text.first?.isUppercase == true)
+                && text.dropFirst().allSatisfy { $0.isLowercase || $0.isWhitespace }
+            // A detached field value can contain OCR spaces and punctuation.
+            // Require evidence beyond just its length or a capitalized name.
+            record.line.plausibleValue = text.utf8.count >= 8 && !record.line.startsNewField
+                && (text.contains(where: \.isNumber) || text.dropFirst().contains(where: \.isUppercase))
+                && (text.contains(where: \.isLetter) || text.allSatisfy { $0.isNumber || $0.isWhitespace })
             // The line's mean glyph advance: long lines of one pane agreeing on it establish a monospace grid.
             if text.count >= 16 { record.line.advance = box.width / CGFloat(text.count) }
             let code = detector.codeContext(text)
             record.line.codeLabel = code.label
             record.line.codeValue = code.value
-            let needsCheck = PrivacyPrefilter.shared.needsCheck(text)
-            let found = needsCheck ? detector.localizedOCRRanges(in: text, hidesPersonalInfo: hidesPersonalInfo)
-                                   : (ranges: [], endsInCredential: false)
+            let possible = PrivacyPrefilter.shared.needsCheck(text)
+            let metadata = possible && detector.isMetadata(text)
+            let needsCheck = possible && !metadata
+            if metadata { record.line.startsNewField = true }
+            func bounds(_ range: Range<String.Index>) -> CGRect? {
+                guard !range.isEmpty, let part = try? candidate.boundingBox(for: range) else { return nil }
+                let rect = full(part.boundingBox)
+                return !rect.isEmpty && rect.intersects(box) ? rect : nil
+            }
+            if metadata && hidesPersonalInfo {
+                record.matches = detector.personalRanges(in: text).map { bounds($0) ?? box }
+            }
+            if !code.value, let leading = detector.codeValueRange(in: text) {
+                record.line.leadingCode = bounds(leading)
+            }
+            let exact = needsCheck ? detector.preciseValues(in: text) : []
+            record.line.hasValue = exact.first.map { $0.lowerBound != text.startIndex } ?? false
+            let fallback = needsCheck ? detector.localizedOCRRanges(in: text, hidesPersonalInfo: hidesPersonalInfo && exact.isEmpty)
+                                      : (ranges: [], endsInCredential: false)
+            // Keep independent matches. The broad OCR matcher also runs through
+            // status columns, quoted arguments and comments after a credential.
+            var found = fallback
+            if !exact.isEmpty {
+                found.ranges.removeAll { broad in exact.contains { $0.overlaps(broad) } }
+                found.endsInCredential = fallback.endsInCredential && found.ranges.last?.upperBound == text.endIndex
+                if hidesPersonalInfo {
+                    record.matches += detector.personalRanges(in: text).map { bounds($0) ?? box }
+                }
+            }
             // A recognized value already extends across nearby fragments. Do not
             // also treat its label and value as an empty field with a wider reach.
-            if needsCheck, !found.endsInCredential, let label = detector.secretLabelRange(in: text) {
+            if needsCheck, !fallback.endsInCredential, exact.isEmpty, let label = detector.secretLabelRange(in: text) {
                 let bounds = (try? candidate.boundingBox(for: label)).map { full($0.boundingBox) }
                 record.line.labelBox = bounds?.isEmpty == false ? bounds : box
-                record.line.readableLabel = bounds?.isEmpty == false && isReadableLabel(text[label])
+                let tail = text[label].split(separator: ":").last
+                record.line.readableLabel = bounds?.isEmpty == false && (isReadableLabel(text[label])
+                    || tail.map { isReadableLabel($0) || $0.hasSuffix(" PASS") } == true)
                 // A bare field name ending a sentence may be a prompt. It can
                 // still pair with a value beside it, but shouldn't seed a chain
                 // of masks on unrelated rows below the sentence.
@@ -140,14 +182,46 @@ extension PrivacyScanner {
                     record.line.prompt = detector.secretLabelRange(in: String(last)) != nil
                 }
             }
-            // Explicit captures are independent of the broad OCR matcher and
-            // cannot seed a row continuation or truncate one of its matches.
-            for value in detector.explicitValues(in: text) {
-                let bounds = (try? candidate.boundingBox(for: value)).map { full($0.boundingBox) }
-                record.matches.append(bounds.flatMap { $0.isEmpty ? nil : $0 } ?? box)
-            }
             record.line.endsInCredential = found.endsInCredential
-            record.line.opensPrivateKey = found.endsInCredential && detector.opensPrivateKey(text)
+            record.line.opensPrivateKey = fallback.endsInCredential && detector.opensPrivateKey(text)
+            for value in exact {
+                guard let ink = bounds(value) else { record.matches.append(box); continue }
+                let before = text[..<value.lowerBound].lastIndex { !$0.isWhitespace }
+                let after = text[value.upperBound...].firstIndex { !$0.isWhitespace }
+                let left = before.flatMap { bounds($0..<text.index(after: $0))?.maxX }
+                let right = after.flatMap { bounds($0..<text.index(after: $0))?.minX }
+                // Keep the gap back to the operator. A cursor can suppress the
+                // first character(s) without making the assignment disappear.
+                var start = min(ink.minX, left ?? ink.minX)
+                // A missing box at the end indicates that Vision's character
+                // indices may be ahead of the ink (e.g. a ligature read as
+                // several letters). Cover the uncertainty back to the nearest
+                // physical word break, even when the flag appears legible.
+                if let tail = text.lastIndex(where: { !$0.isWhitespace }),
+                   bounds(tail..<text.index(after: tail)) == nil {
+                    var lost = 0
+                    for index in text.indices.reversed() where !text[index].isWhitespace {
+                        if bounds(index..<text.index(after: index)) != nil || lost == 8 { break }
+                        lost += 1
+                    }
+                    var edge = ink.minX
+                    for i in text[..<value.lowerBound].indices.reversed() where !text[i].isWhitespace && lost > 0 {
+                        guard let glyph = bounds(i..<text.index(after: i)) else { break }
+                        if edge - glyph.maxX > 0.5 * box.height * aspect { break }
+                        start = min(start, glyph.minX); edge = glyph.minX
+                        lost -= 1
+                    }
+                }
+                let rect = CGRect(x: start, y: min(ink.minY, box.minY), width: ink.maxX - start,
+                                  height: max(ink.maxY, box.maxY) - min(ink.minY, box.minY))
+                    .insetBy(dx: 0, dy: -1 / CGFloat(CVPixelBufferGetHeight(pixelBuffer)))
+                record.matches.append(rect)
+                record.neighbors.append(Neighbors(value: rect, left: left, right: right))
+                if value.upperBound == text.endIndex && fallback.endsInCredential {
+                    record.line.endsInCredential = true
+                    record.line.secret = fallback.ranges.last.flatMap(bounds) ?? box
+                }
+            }
             for range in found.ranges {
                 // A detected secret must never pass unredacted: if Vision cannot localize the
                 // matched range, hide the whole recognized line instead.
@@ -173,7 +247,7 @@ extension PrivacyScanner {
                 // field nor a personal-info match owns the token on the next row.
                 if found.endsInCredential && range == found.ranges.last { record.line.secret = b }
             }
-            if let edge = record.line.columnEnd, found.endsInCredential, let last = record.matches.last,
+            if let edge = record.line.columnEnd, record.line.endsInCredential, let last = record.matches.last,
                edge > last.minX, edge < last.maxX {
                 record.matches[record.matches.count - 1].size.width = edge - last.minX
                 record.line.endsInCredential = false
@@ -275,7 +349,13 @@ extension PrivacyScanner {
         let lines = records.map(\.line)
         let context = contextualRedactions(lines, aspect: aspect)
         let tails = wrapTails(lines, context: context).map(\.rect)
-        return mergeRows(records.flatMap(\.matches) + context + tails, aspect: aspect)
+        var neighbors = records.flatMap(\.neighbors)
+        for line in lines where line.readableLabel {
+            if let l = line.labelBox {
+                neighbors.append(Neighbors(value: CGRect(x: l.maxX, y: l.minY, width: 0, height: l.height), left: l.maxX))
+            }
+        }
+        return mergeRows(records.flatMap(\.matches) + context + tails, aspect: aspect, neighbors: neighbors)
     }
 
     /// Fast OCR joins text from adjacent windows into one observation. An observation crossing a
@@ -329,6 +409,9 @@ extension PrivacyScanner {
         var columnEnd: CGFloat?
         var codeLabel = false
         var codeValue = false
+        var leadingCode: CGRect?
+        var hasValue = false
+        var plausibleValue = false
     }
 
     /// Lines hidden by their neighbours, in Vision's normalized, bottom-left-origin coordinates.
@@ -345,6 +428,7 @@ extension PrivacyScanner {
     /// from the secret, label and continuation text itself, except that a private key's header, a line of
     /// capitals, reads as a low box and so reaches 1.3 text heights down instead of one, never from text of another window joined into the line.
     static func contextualRedactions(_ input: [OCRLine], aspect: CGFloat) -> [CGRect] {
+        guard input.contains(where: { $0.labelBox != nil || $0.codeLabel || $0.secret != nil || $0.endsInCredential }) else { return [] }
         var lines = input
         var hidden: [CGRect] = []
         var labels: [CGRect] = []
@@ -385,20 +469,53 @@ extension PrivacyScanner {
         }
         for i in lines.indices where lines[i].codeLabel {
             let name = lines[i].box
-            if let j = next(after: name, of: i, reach: 16 * name.height * aspect), lines[j].codeValue {
-                hidden.append(lines[j].box)
+            if let j = next(after: name, of: i, reach: 28 * name.height * aspect) {
+                if lines[j].codeValue { hidden.append(lines[j].box) }
+                else if let leading = lines[j].leadingCode { hidden.append(leading) }
             }
         }
-        // A table can have larger gutters. Require three independently
-        // recognized name/value pairs with aligned value starts in the same
-        // pane. A lone label must never reach across a wide gap.
+        // Don't follow a wrapped value into the next pair of cells. Require
+        // both cells to line up with a pair on a different row of this pane.
+        var leftCells: [Int: Int] = [:]
+        for i in lines.indices {
+            let l = lines[i].box
+            if let j = next(after: l, of: i, reach: 32 * l.height * aspect),
+               lines[j].box.minX - l.maxX > l.height * aspect {
+                leftCells[j] = i
+            }
+        }
+        func paired(_ i: Int, _ j: Int) -> Bool {
+            guard let a = leftCells[i], let b = leftCells[j] else { return false }
+            let unit = max(lines[i].box.height, lines[j].box.height) * aspect
+            return abs(lines[a].box.minX - lines[b].box.minX) < unit &&
+                abs(lines[i].box.minX - lines[j].box.minX) < 1.5 * unit
+        }
+        // Across a wide gutter require three aligned pairs, or two
+        // independently token-shaped values with both columns aligned.
+        // A lone label must never reach across a wide gap.
         var pairs: [Int: Int] = [:]
         for i in lines.indices {
-            guard let l = lines[i].labelBox, !lines[i].prompt,
-                  let j = next(after: l, of: i, reach: 12 * l.height * aspect),
-                  lines[j].rawStartCouldContinue == true, !lines[j].startsNewField,
+            guard let l = lines[i].labelBox, !lines[i].prompt || lines[i].readableLabel,
+                  let j = next(after: l, of: i, reach: 32 * l.height * aspect),
+                  lines[j].plausibleValue || lines[j].rawStartCouldContinue == true, !lines[j].startsNewField,
                   lines[j].labelBox == nil, lines[j].box.width >= 4 * l.height * aspect else { continue }
             pairs[i] = j
+        }
+        func corroborated(_ value: Int) -> Bool {
+            let peers = Set(pairs.values.filter { other in
+                value != other && sharesPane(lines[value], lines[other]) &&
+                    abs(lines[value].box.minX - lines[other].box.minX) <= lines[value].box.height * aspect
+            })
+            if peers.count >= 2 { return true }
+            guard lines[value].plausibleValue else { return false }
+            if peers.contains(where: { lines[$0].plausibleValue && paired(value, $0) }) { return true }
+            // A form can contain one password and many short numeric
+            // codes. Both columns must agree on three other rows nearby.
+            guard let name = leftCells[value], lines[name].readableLabel else { return false }
+            return leftCells.keys.filter { j in
+                j != value && paired(value, j) && sharesPane(lines[value], lines[j]) &&
+                    abs(lines[j].box.midY - lines[value].box.midY) < 20 * lines[value].box.height
+            }.count >= 3
         }
         for index in lines.indices {
             guard let l = lines[index].labelBox else { continue }
@@ -406,16 +523,31 @@ extension PrivacyScanner {
                 if lines[value].startsNewField && lines[index].prompt { continue }
                 hide(value, after: l); extendRow(value)
                 if !lines[index].readableLabel { labels.append(l) }
-            } else if let value = pairs[index], pairs.count >= 3,
-                      Set(pairs.values.filter({ other in
-                          sharesPane(lines[value], lines[other]) &&
-                          abs(lines[value].box.minX - lines[other].box.minX) <= l.height * aspect
-                      })).count >= 3 {
+            } else if let value = pairs[index], corroborated(value) {
                 hide(value, after: lines[value].box)
                 extendRow(value)
             } else if !lines[index].prompt {
                 lines[index].secret = lines[index].secret.map { $0.union(l) } ?? l
                 if !lines[index].readableLabel { wrappedLabels.append((index, l)) }
+            }
+        }
+        // In a form the value is often indented below a field name. Only
+        // accept the first row underneath. Skip a label that already has a
+        // value beside it, so an unrelated row can't extend its reach.
+        for i in lines.indices where lines[i].codeLabel || lines[i].readableLabel {
+            let name = lines[i].box
+            guard !lines[i].prompt, !lines[i].hasValue,
+                  next(after: name, of: i, reach: 28 * name.height * aspect) == nil, pairs[i] == nil else { continue }
+            let unit = name.height * aspect
+            let below = lines.indices.filter { j in
+                let box = lines[j].box
+                return box.maxY <= name.midY && name.minY - box.maxY <= 2.3 * name.height
+                    && abs(box.minX - name.minX) <= 1.6 * unit && sharesPane(lines[i], lines[j])
+            }.max { lines[$0].box.maxY < lines[$1].box.maxY }
+            guard let j = below, !lines[j].hasValue, lines[j].labelBox == nil, !lines[j].startsNewField else { continue }
+            if lines[i].codeLabel, let code = lines[j].leadingCode { hidden.append(code) }
+            else if lines[j].plausibleValue || lines[j].codeValue {
+                hide(j, after: lines[j].box); extendRow(j)
             }
         }
         for index in lines.indices where lines[index].endsInCredential { extendRow(index) }
@@ -433,6 +565,7 @@ extension PrivacyScanner {
                 lines[below].continuations.filter { b in
                     b.maxY <= l.midY && l.minY - b.maxY < (lines[index].opensPrivateKey ? 1.3 : 1) * l.height && b.minX <= max(rowStart + 1.5 * unit, l.midX)
                         && b.maxX > rowStart && !lines[below].startsNewField && sharesPane(lines[index], lines[below])
+                        && !lines[below].hasValue && !lines[below].readableLabel && !paired(index, below)
                 }.map { (line: below, box: $0) }
             }
             guard let nearest = candidates.max(by: { $0.box.maxY < $1.box.maxY }) else { continue }
@@ -451,7 +584,19 @@ extension PrivacyScanner {
                 }
             }
             for c in chosen {
-                if !hidden.contains(c.box) { hidden.append(c.box) }
+                var cover = c.box
+                // Reflow can move another glyph or two to the end of a
+                // continuation between scans. Stay inside the observed
+                // parent row and stop at any independently read neighbor.
+                if let pane = lines[index].pane, let advance = lines[c.line].advance,
+                   advance > 0, c.box.width > 12 * advance, l.maxX > c.box.maxX,
+                   c.box.maxX + 6 * advance >= l.maxX, pane.maxX - l.maxX < 6 * advance {
+                    let edge = lines.lazy.map(\.box).filter {
+                        $0.midY > c.box.minY && $0.midY < c.box.maxY && $0.minX >= c.box.maxX
+                    }.map(\.minX).min() ?? pane.maxX
+                    cover.size.width += min(2 * advance, l.maxX - c.box.maxX, edge - c.box.maxX)
+                }
+                if !hidden.contains(cover) { hidden.append(cover) }
                 // The next row continues from this column, not from another window's text joined left;
                 // a secret the line itself holds keeps its own start.
                 let own = lines[c.line].secret
@@ -495,7 +640,7 @@ extension PrivacyScanner {
             let row = same.filter { abs($0.box.midY - nextY) <= line.box.height * 0.6 && $0.box.maxX >= left }
             let fresh = row.filter { $0.box.minX <= left + c }
             // A row read in full is not a tail: its own text decides it.
-            if fresh.contains(where: { $0.rawStartCouldContinue == false || $0.box.width > 8 * c }) { continue }
+            if fresh.contains(where: { $0.readableLabel || $0.hasValue || $0.rawStartCouldContinue == false || $0.box.width > 8 * c }) { continue }
             // The whole row pitch: OCR boxes sit a pixel or two off the glyph cells.
             var tail = CGRect(x: left, y: nextY - pitch / 2, width: 8 * c, height: pitch).intersection(pane)
             if let ink = fresh.first(where: { $0.rawStartCouldContinue == true && $0.box.width <= 8 * c }) {
@@ -514,7 +659,7 @@ extension PrivacyScanner {
     /// Merges fragments of one text row (vertical overlap at least half the shorter height, horizontal
     /// gap at most one text height), then pads each box by its text height: 0.4 h left and right,
     /// 0.25 h above and below. Boxes on different rows never merge, so coverage stays line-tight.
-    static func mergeRows(_ boxes: [CGRect], aspect: CGFloat) -> [CGRect] {
+    static func mergeRows(_ boxes: [CGRect], aspect: CGFloat, neighbors: [Neighbors] = []) -> [CGRect] {
         var rows = boxes.filter { !$0.isNull && !$0.isEmpty }
         var merged = true
         while merged {
@@ -534,7 +679,13 @@ extension PrivacyScanner {
         }
         let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
         return rows.map { box in
-            box.insetBy(dx: -0.4 * box.height * aspect, dy: -0.25 * box.height).intersection(unit)
+            let padded = box.insetBy(dx: -0.4 * box.height * aspect, dy: -0.25 * box.height)
+            var left = padded.minX, right = padded.maxX
+            for n in neighbors where n.value.midY > box.minY && n.value.midY < box.maxY {
+                if let edge = n.left, abs(n.value.minX - box.minX) < 1e-7 { left = max(left, min(edge, box.minX)) }
+                if let edge = n.right, abs(n.value.maxX - box.maxX) < 1e-7 { right = min(right, max(edge, box.maxX)) }
+            }
+            return CGRect(x: left, y: padded.minY, width: right - left, height: padded.height).intersection(unit)
         }
     }
 }

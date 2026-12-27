@@ -1,0 +1,85 @@
+import Foundation
+import Testing
+@testable import StreamApp
+
+struct PrivacyPreciseValuesTests {
+    private let detector = SensitiveTextDetector()
+
+    @Test func capturesValuesWithoutPromptOrStatus() {
+        for (line, expected) in [
+            ("Your verification code is 156370. Do not share it.", ["156370"]),
+            ("944 283 is your login code.", ["944 283"]),
+            ("Use 349721 as your sign-in code.", ["349721"]),
+            ("To confirm your email, enter 941620.", ["941620"]),
+            ("Meeting passcode: Dztv8Kue Join", ["Dztv8Kue"]),
+            ("Keypad code: 7745 Press enter", ["7745"]),
+            ("One-time password: 548872 Copy", ["548872"]),
+            ("Access code: 481 258 502 Reset", ["481 258 502"]),
+            ("Invitation code: ABCD-TEQP Share", ["ABCD-TEQP"]),
+            ("Recoveiy code: G3WH - XD47- 93PG Copy", ["G3WH - XD47- 93PG"]),
+            ("Recovery code: KXMF 39TU 76GZ Copy", ["KXMF 39TU 76GZ"]),
+            ("export KEY_API_KEY=sk- pro j- XYTWXrFvR jL23TOiy", ["sk- pro j- XYTWXrFvR jL23TOiy"]),
+            ("Client secret GOCSPX-5432ABCDEFGH9876 Active", ["GOCSPX-5432ABCDEFGH9876"]),
+            ("App password F7jQ xfAa YH23 DQ3s Revoke", ["F7jQ xfAa YH23 DQ3s"]),
+            ("WPA2 passphrase xr52h_kH4rT Show", ["xr52h_kH4rT"]),
+            ("env SMTP PASS=quiet.Cloud!4", ["quiet.Cloud!4"]),
+            ("🌐 export TOKEN=abc API_KEY=xyz MODE=debug", ["abc", "xyz"]),
+            (#"{"password":"a, b \" c; # d","mode":"fast","token":"abc"}"#, [#"a, b \" c; # d"#, "abc"]),
+            ("SAS_TOKEN=sv=2024&sr=b&sig=A9%2Babcd%3D", ["sv=2024&sr=b&sig=A9%2Babcd%3D"]),
+            ("DB_PASSWORD=duck&river=LongBlueTree", ["duck&river=LongBlueTree"]),
+            ("Password='keep spaces; # even here' --retry 1", ["keep spaces; # even here"]),
+            ("token='unterminated argument # more", ["unterminated argument # more"]),
+            ("URL=redis://agent:Candle@light@cache:6379/0", ["Candle@light"]),
+            ("https://test.dev/invite?token=AZ6R8n&campaign=ref", ["AZ6R8n"]),
+            ("Server=db;UID=alice;Password=Meadow93!;Database=app", ["Meadow93!"]),
+            ("Cookie: sid=9c12007eaa; theme=dark", ["9c12007eaa"]),
+            ("$ curl -u guest:test123! https://test.dev", ["test123!"]),
+            ("curl -u 'dev:one two' --quiet", ["one two"]),
+            (#"Password: 7"BlueTree945!z"#, [#"7"BlueTree945!z"#]),
+            ("API_KEY=Rip'ple34 # sample", ["Rip'ple34"]),
+            (#"Password: "alpha"bravo1""#, [#"alpha"bravo1""#]),
+            ("Password: correct horse battery staple", ["correct horse battery staple"]),
+            ("sshpass -p -Abc1234 ssh host", ["-Abc1234"]),
+            ("Password: amber4 river stone # notes", ["amber4 river stone"]),
+            ("https://test.dev/?token=uQ4e Jrpzk7&view=compact", ["uQ4e Jrpzk7"]),
+            ("Passphrase=correct horse battery staple # word list", ["correct horse battery staple"]),
+            ("mysql -u owner -pMyFancySecret production", ["MyFancySecret"]),
+            ("https://test.dev/?token=violet&token=amber", ["violet", "amber"]),
+            ("Server=db;Password=violet;User=dev;Password=amber", ["violet", "amber"]),
+            ("curl -u demo@example.test:violet", ["violet"]),
+            (#"curl -u domain\user:violet"#, ["violet"]),
+            ("redis-cli -a Blue4KTeh6 ping", ["Blue4KTeh6"]),
+            ("git -c 'Authorization: Bearer 0AbcDefgh456' fetch", ["0AbcDefgh456"]),
+            ("Authorization.. Bea re r x67ghD1j j KyUXI3h0", ["x67ghD1j j KyUXI3h0"]),
+            ("export ACCESS TOKExgho Ja54U8wMpGTUxfs Tx3Bv68P", ["gho Ja54U8wMpGTUxfs Tx3Bv68P"]),
+            ("API key: q8JU3 r9Rr1PL8 # status", ["q8JU3 r9Rr1PL8"]),
+        ] {
+            #expect(PrivacyPrefilter.shared.needsCheck(line), "\(line)")
+            #expect(detector.preciseValues(in: line).map { String(line[$0]) } == expected, "\(line)")
+        }
+    }
+
+    @Test func separatedColumnsRequireContext() {
+        for (cell, code) in [("853 284 15s", "853 284"), ("ab34-de56-3bd1 Copy", "ab34-de56-3bd1")] {
+            #expect(detector.preciseValues(in: cell).isEmpty)
+            #expect(!detector.codeContext(cell).value)
+            #expect(detector.codeValueRange(in: cell).map { String(cell[$0]) } == code)
+        }
+        #expect(detector.codeContext("Your temporary PIN is").label)
+        for label in ["env:SMTP PASS", "Access key ID", "settings[ DB PASSWORD' I", "settings[ API KEY ]"] {
+            #expect(detector.secretLabelRange(in: label) != nil, "\(label)")
+            #expect(detector.preciseValues(in: label).isEmpty, "\(label)")
+        }
+    }
+
+    @Test func skipsNonCredentialCountersAndProse() {
+        for line in ["Order number 345678", "status code: 401", "ssh -p 2200 server", "mysql -P 3306",
+                     "token count: 430", "users: 12 | max_tokens: 8192 | set new password",
+                     "TOKEN COUMT=125", "change password instructions", "Last password change October 15",
+                     "password policy: 10 characters", "security code required", "PIN this message",
+                     "npm install typescript", "hf download Qwen 7B", "session timeout: 240"] {
+            #expect(detector.preciseValues(in: line).isEmpty, "\(line)")
+            #expect(detector.localizedOCRRanges(in: line, hidesPersonalInfo: false).ranges.isEmpty, "\(line)")
+        }
+    }
+}
