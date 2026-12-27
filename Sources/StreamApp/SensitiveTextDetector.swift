@@ -4,7 +4,7 @@ struct SensitiveTextDetector {
     // Token counters and tokenizer settings often sit next to actual credentials.
     // Only rule out exact metadata suffixes. A following "_KEY", for instance,
     // still needs the normal checks, and a token-shaped value matches on its own.
-    private static let credentialName = #"(?:api[_-]?key|secret|token(?!s["']?\s*[:=]\s*[0-9]+(?:\s|[,;}]|$))(?!(?:izer|ization|s?[_-]?(?:count|limit|budget|usage|length|type))(?=["']?\s*[:=]|$))|password(?![_-]?(?:strength|policy|length)(?=["']?\s*[:=]|$))|passwd|pwd|passphrase|(?:access|private|stream|signing)[_-]?key)"#
+    private static let credentialName = #"(?:api[_-]?key|secret|token(?!s["']?\s*[:=]\s*[0-9]+(?:\s|[,;}]|$))(?!(?:izer|ization|s?[_-]?(?:count|limit|budget|usage|length|type))(?=["']?\s*[:=]|$))|password(?![_-]?(?:strength|policy|length)(?=["']?\s*[:=]|$))|passwd|pwd|passphrase|(?<=[_-])pass\b|(?:access|private|stream|signing)[_-]?key)"#
     private static let credentials: [NSRegularExpression] = [
         try! NSRegularExpression(pattern: #"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]+PRIVATE KEY(?: BLOCK)?-----)?"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#, options: [.caseInsensitive]),
@@ -170,7 +170,7 @@ struct SensitiveTextDetector {
             ("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*') (?=$|\s|[,;}\]])
           | (?:[:=]\s*|--[\w-]+\s+) (["'] .*$)
           | [,;]\s+
-          | (?:[,;&]|\s+) (?=["']?[A-Za-z_][\w.-]*["']?\s*[:=]\s*[^\s=])
+          | \s+ (?=["']?[A-Za-z_][\w.-]*["']?\s*[:=]\s*[^\s=])
           | \s+ (?=\x23\s|//\s|-[-_][A-Za-z]|-\s*[A-Za-z]{3,}\b)
           | \s+ (?=[A-Za-z_][A-Za-z_.-]{2,}(?:[.]['.]|['][.])\s+\S)
         )
@@ -215,6 +215,34 @@ struct SensitiveTextDetector {
         }
         guard appendField(to: line.endIndex) else { return whole }
         return (ranges, open)
+    }
+
+    // A short numeric code is sensitive only with a credential label.
+    // The shape check also applies to values in separate table cells.
+    private static let codeName = #"(?:pin|otp|passcode|(?:2fa|mfa|verification|authentication|login|security|backup|recovery|one[- ]?time)[ _-]?code)"#
+    private static let codeShape = #"(?:[a-z0-9]{3,6}(?:-[a-z0-9]{3,6}){2,5}|[0-9]{3,4}[ -][0-9]{3,4}|[0-9]{4,8})"#
+    private static let codeLabel = try! NSRegularExpression(pattern: #"\b\#(codeName)\s*[:=.'’]*$"#, options: [.caseInsensitive])
+    private static let codeCell = try! NSRegularExpression(pattern: #"^\#(codeShape)$"#, options: [.caseInsensitive])
+    private static let explicit = [
+        try! NSRegularExpression(pattern: #"\b\#(codeName)[\s:=.'’]+(\#(codeShape))(?![a-z0-9-])"#, options: [.caseInsensitive]),
+        // --user takes user:password. Short -p is only meaningful in known tool contexts.
+        try! NSRegularExpression(pattern: #"(?<!\S)(?:--user|-u)[ =]+["']?[^\s:]+:([^\s]+)"#),
+        try! NSRegularExpression(pattern: #"\b(?:sqlcmd|mysql|mariadb|sshpass|az\s+login|docker\s+login)\b.{0,180}?\s-[pP]\s+((?!--)\S+)"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\bnet\s+use\s+(?:[a-z]:\s+)?\\\\\S+\s+([^/\s]\S*)"#, options: [.caseInsensitive])
+    ]
+
+    func codeContext(_ line: String) -> (label: Bool, value: Bool) {
+        let full = NSRange(line.startIndex..., in: line)
+        let label = Self.codeLabel.firstMatch(in: line, range: full) != nil
+        let value = line.utf8.count <= 41 && Self.codeCell.firstMatch(in: line, range: full) != nil
+        return (label, value)
+    }
+
+    func explicitValues(in line: String) -> [Range<String.Index>] {
+        let full = NSRange(line.startIndex..., in: line)
+        return Self.explicit.flatMap { rule in
+            rule.matches(in: line, range: full).compactMap { Range($0.range(at: 1), in: line) }
+        }
     }
 
     private static let fieldStart = try! NSRegularExpression(pattern:

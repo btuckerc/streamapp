@@ -120,6 +120,9 @@ extension PrivacyScanner {
                 && text.allSatisfy { $0.isLowercase || $0.isWhitespace }
             // The line's mean glyph advance: long lines of one pane agreeing on it establish a monospace grid.
             if text.count >= 16 { record.line.advance = box.width / CGFloat(text.count) }
+            let code = detector.codeContext(text)
+            record.line.codeLabel = code.label
+            record.line.codeValue = code.value
             let needsCheck = PrivacyPrefilter.shared.needsCheck(text)
             let found = needsCheck ? detector.localizedOCRRanges(in: text, hidesPersonalInfo: hidesPersonalInfo)
                                    : (ranges: [], endsInCredential: false)
@@ -136,6 +139,12 @@ extension PrivacyScanner {
                 if words.count >= 3, let last = words.last, words.allSatisfy({ $0.allSatisfy(\.isLowercase) }) {
                     record.line.prompt = detector.secretLabelRange(in: String(last)) != nil
                 }
+            }
+            // Explicit captures are independent of the broad OCR matcher and
+            // cannot seed a row continuation or truncate one of its matches.
+            for value in detector.explicitValues(in: text) {
+                let bounds = (try? candidate.boundingBox(for: value)).map { full($0.boundingBox) }
+                record.matches.append(bounds.flatMap { $0.isEmpty ? nil : $0 } ?? box)
             }
             record.line.endsInCredential = found.endsInCredential
             for range in found.ranges {
@@ -315,6 +324,8 @@ extension PrivacyScanner {
         var prompt = false
         var isProse = false
         var columnEnd: CGFloat?
+        var codeLabel = false
+        var codeValue = false
     }
 
     /// Lines hidden by their neighbours, in Vision's normalized, bottom-left-origin coordinates.
@@ -366,6 +377,12 @@ extension PrivacyScanner {
                 if lines[right].isProse,
                    lines[right].box.minX - lines[current].box.maxX > lines[current].box.height * aspect { break }
                 hide(right, after: lines[current].box); current = right
+            }
+        }
+        for i in lines.indices where lines[i].codeLabel {
+            let name = lines[i].box
+            if let j = next(after: name, of: i, reach: 16 * name.height * aspect), lines[j].codeValue {
+                hidden.append(lines[j].box)
             }
         }
         // A table can have larger gutters. Require three independently

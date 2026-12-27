@@ -61,6 +61,31 @@ struct PrivacyRecognitionTests {
         #expect(!detector.startsNewField("bW9yZQ=="))
     }
 
+    @Test func keepsEmbeddedAssignmentsAndSignedQueryParameters() {
+        for line in ["SAS_TOKEN=sv=2023-11-03&sr=b&sig=Abcdefghi%2BJKLMNopqrtuv%2Fghijklmn%2BAbcdEfghi%3D",
+                     "DB_PASSWORD=duck&river=LongBlueTree", "TOKEN=a,b=c;d=e", "MAIL_PASS=x9a1"] {
+            let result = detector.localizedOCRRanges(in: line, hidesPersonalInfo: false)
+            #expect(result.ranges.map { String(line[$0]) } == [line])
+        }
+    }
+
+    @Test func codesRequireCredentialContextAndHideOnlyTheValue() {
+        for (text, value) in [("Verification code: 445 832 expires soon", "445 832"), ("PIN 0451", "0451"),
+                              ("Recovery code: A2BD-4567-CD12", "A2BD-4567-CD12"),
+                              ("curl --user alice:words! url", "words!"), ("sqlcmd -U dev -P ax!3 -d db", "ax!3")] {
+            #expect(detector.explicitValues(in: text).map { String(text[$0]) } == [value])
+        }
+        for text in ["status code: 200", "port: 9090", "ssh -p 2222 host", "123456", "pin this"] {
+            #expect(detector.explicitValues(in: text).isEmpty)
+        }
+        typealias Line = PrivacyScanner.OCRLine
+        let name = CGRect(x: 0.1, y: 0.3, width: 0.12, height: 0.04)
+        let digits = name.offsetBy(dx: 0.3, dy: 0)
+        let lines = [Line(box: name, codeLabel: detector.codeContext("Backup code").label),
+                     Line(box: digits, codeValue: detector.codeContext("101090").value)]
+        #expect(PrivacyScanner.contextualRedactions(lines, aspect: 1) == [digits])
+    }
+
     @Test func wideGuttersNeedCorroboratingRows() {
         typealias Line = PrivacyScanner.OCRLine
         var lines: [Line] = [], values: [CGRect] = []
