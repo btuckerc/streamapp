@@ -1,19 +1,25 @@
 import Foundation
 
 struct SensitiveTextDetector {
+    private static let privateKey = "BEGIN ?(?:RSA|EC|OPENSSH|DSA|PGP)? ?PRIVATE ?KEY"
+    /// Fast OCR reads the `_` of a key's prefix as a space (`sk live 51H…`) and drops dashes and letters, so prefixes
+    /// take either and lengths leave some room. Without its `_` a prefix needs a value of random-looking case and digits.
     private static let patterns: [NSRegularExpression] = [
-        try! NSRegularExpression(pattern: #"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]+PRIVATE KEY(?: BLOCK)?-----)?"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]+PRIVATE KEY(?: BLOCK)?-----)?|(?-i:"# + privateKey + ")", options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b|\bsk-ant-[A-Za-z0-9_-]{12,}\b"#, options: [.caseInsensitive]),
-        try! NSRegularExpression(pattern: #"\b(?:sk|rk)_live_[A-Za-z0-9]{12,}\b"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b|\b(?:sk|rk)[_ ]?(?:live|test)[_ ]?(?=[A-Za-z0-9]*(?-i:[a-z][A-Z]))[A-Za-z0-9]{16,}"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\bxox[abprs]-[A-Za-z0-9-]{12,}\b|https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"#, options: [.caseInsensitive]),
-        try! NSRegularExpression(pattern: #"\bAIza[A-Za-z0-9_-]{35}\b"#),
+        try! NSRegularExpression(pattern: #"\bAIza[A-Za-z0-9_-]{28,}"#),
+        // GitLab, npm, Hugging Face, and a Twitch stream key.
+        try! NSRegularExpression(pattern: #"\bglpat-[A-Za-z0-9_-]{16,}|\b(?:npm|hf)_[A-Za-z0-9]{28,}|\b(?:npm|hf) ?(?=(?:[A-Za-z]*\d){2})(?=[a-z0-9]*(?-i:[A-Z]))[A-Za-z0-9]{28,}|\blive[_ ]?\d{6,}[_ ]?[A-Za-z0-9]{20,}"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"#),
-        try! NSRegularExpression(pattern: #"\bAuthorization\s*:\s*Bearer\s+\S+"#, options: [.caseInsensitive]),
-        try! NSRegularExpression(pattern: #"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s]+"#, options: [.caseInsensitive]),
-        // `NAME = value`, or `NAME-value` with a digit in a value of 8+ characters: fast OCR misreads `=` as `-`.
-        try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*(?:["']?\s*[:=]\s*["']?[^\s,;"']+|\s*-\s*(?=[A-Za-z0-9_+/]*\d)[A-Za-z0-9_+/]{8,})"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\bAuthorization\s*:\s*Bearer\s+\S+|\bBearer\s+(?=\S*\d)[A-Za-z0-9._~+/=-]{16,}"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s]+|\b(?:postgres(?:ql)?|mysql|mariadb|mongodb|redis|amqps?)(?:\+[a-z]+)?[^\w\s]{1,3}[/Il1|]{2}[^\s@]+@[^\s]+"#, options: [.caseInsensitive]),
+        // `NAME = value`, or `NAME-value` with a digit in a value of 8+ characters: fast OCR misreads `=` as `-`,
+        // and `:` as `'.` (`apiKey'.`).
+        try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*(?:["']?\s*[:=]\s*["']?[^\s,;"']+|'\.\s*["']?(?=\S*\d)[^\s,;"']{8,}|\s*-\s*(?=[A-Za-z0-9_+/]*\d)[A-Za-z0-9_+/]{8,})"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"#, options: [.caseInsensitive]),
         try! NSRegularExpression(pattern: #"(?<![\w-])(?:\+?\d[\d ().-]{8,}\d)(?![\w-])"#),
         try! NSRegularExpression(pattern: #"\b\d{3}-\d{2}-\d{4}\b"#),
@@ -22,8 +28,10 @@ struct SensitiveTextDetector {
     private static let entropyPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9])"#)
     /// A label such as `aws_secret_access_key =` or `"client_secret":` with no value. Fast OCR
     /// returns the value beside it as a separate observation.
-    private static let labelPattern = try! NSRegularExpression(pattern: #"(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*["']?[:=]?["']?$"#, options: [.caseInsensitive])
-    private static let secretCount = 11
+    private static let labelPattern = try! NSRegularExpression(pattern: #"(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*["']?(?:[:=]|'\.)?["']?$"#, options: [.caseInsensitive])
+    /// How a key begins, when OCR broke up what follows it.
+    private static let prefixPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])(?:sk-|gh[pousr]_|glpat-|xox[abprs]-|AIza|eyJ)[A-Za-z0-9]"#)
+    private static let secretCount = 12
 
     func ranges(in line: String, hidesPersonalInfo: Bool = true, includesEntropy: Bool = true) -> [Range<String.Index>] {
         var output = credentialRanges(in: line, includesEntropy: includesEntropy)
@@ -54,8 +62,8 @@ struct SensitiveTextDetector {
     private func personalRanges(in line: String) -> [Range<String.Index>] {
         matches(of: Self.patterns[Self.secretCount...], in: line).compactMap { match in
             let text = String(line[match.range])
-            if match.pattern == 12, Self.digitCount(text) < 10 || Self.digitCount(text) > 12 { return nil }
-            if match.pattern == 14, !Self.luhn(text) { return nil }
+            if match.pattern == 13, Self.digitCount(text) < 10 || Self.digitCount(text) > 12 { return nil }
+            if match.pattern == 15, !Self.luhn(text) { return nil }
             return match.range
         }
     }
@@ -63,7 +71,7 @@ struct SensitiveTextDetector {
     /// Fast-OCR glyph confusions, one character for one: a symbol misread inside a token reads as a
     /// token character (`ghp_DxOWq&OXEM`, `PPYth)ig8`), and look-alike digits and symbols read as the
     /// letters of a credential name (`8pi k&y` for `api key`).
-    private static let inToken: [Character: Character] = ["&": "x", "@": "x", "$": "x", "|": "x", "!": "x", "(": "x", ")": "x", "[": "x", "]": "x", "{": "x", "}": "x"]
+    private static let inToken: [Character: Character] = ["&": "x", "@": "x", "$": "x", "|": "x", "!": "x", "(": "x", ")": "x", "[": "x", "]": "x", "{": "x", "}": "x", "<": "x", "'": "x", "%": "x"]
     private static let asLetter: [Character: Character] = ["8": "a", "&": "e", "@": "a", "$": "s", "0": "o", "1": "l", "5": "s", "|": "l", "!": "l"]
 
     /// What to hide in one fast-OCR line, and whether the line ends in a credential. Credential
@@ -105,6 +113,9 @@ struct SensitiveTextDetector {
             let wordStart = head[..<wordEnd].lastIndex { !($0.isLetter || $0.isNumber || "_.-".contains($0)) }.map { line.index(after: $0) } ?? line.startIndex
             if wordStart < wordEnd { start = wordStart }
         }
+        // A misread character inside a key (`sk-FAKESip,.OlIUc3 jACU…`) leaves the match starting after it.
+        let before = NSRange(line.startIndex..<start, in: line)
+        if let key = Self.prefixPattern.firstMatch(in: line, range: before).flatMap({ Range($0.range, in: line) }) { start = key.lowerBound }
         // A pointer over the name cuts the line before it (`pi key=tsk ofX3Mj 6jCiv…`), leaving no name
         // match: the value's split-off head (`tsk`) is hidden from the assignment.
         if let op = line[..<start].lastIndex(where: { $0 == "=" || $0 == ":" }),
@@ -135,6 +146,8 @@ struct SensitiveTextDetector {
         if first > 0, line[words[first - 1]].allSatisfy({ $0.isLetter || $0.isNumber || "_.-".contains($0) }) { first -= 1 }
         return words[first].lowerBound..<words[words.count - 1].upperBound
     }
+
+    func opensPrivateKey(_ line: String) -> Bool { line.range(of: Self.privateKey, options: .regularExpression) != nil }
 
     /// True for a line that could be the wrapped remainder of a secret: one token once the spaces fast
     /// OCR inserts are removed, not itself an assignment (`NAME=value`; trailing base64 `=` padding is

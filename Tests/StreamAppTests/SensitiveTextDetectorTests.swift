@@ -178,6 +178,14 @@ struct SensitiveTextDetectorTests {
         let skewed = seed(CGRect(x: 0.066, y: 0.487, width: 0.39, height: 0.019))
         let edge = CGRect(x: 0.138, y: 0.466, width: 0.202, height: 0.015)
         #expect(PrivacyScanner.contextualRedactions([skewed, token(edge)], aspect: 0.5625) == [edge])
+        // Boxes read in an editor with rows 1.6 times the font size: a private key's header in capitals
+        // reads as a low box, and its first row still continues it; a row one blank line away does not.
+        var header = seed(row(0.60, width: 0.3))
+        let body = row(0.532, width: 0.6), apart = row(0.50, width: 0.6)
+        #expect(PrivacyScanner.contextualRedactions([header, token(body)], aspect: 1).isEmpty)
+        header.opensPrivateKey = true
+        #expect(PrivacyScanner.contextualRedactions([header, token(body)], aspect: 1) == [body])
+        #expect(PrivacyScanner.contextualRedactions([header, token(apart)], aspect: 1).isEmpty)
         // A label ending its line with the value wrapped below hides both; with no wrap, nothing.
         let name = row(0.60, x: 0.02, width: 0.25)
         let trailing = Line(box: row(0.60, width: 0.3), labelBox: name)
@@ -214,6 +222,41 @@ struct SensitiveTextDetectorTests {
         let corner = PrivacyScanner.mergeRows([CGRect(x: 0, y: 0, width: 0.1, height: 0.04)], aspect: 1)
         #expect(corner.count == 1 && corner[0].minX == 0 && corner[0].minY == 0)
         #expect(abs(corner[0].maxX - 0.116) < 1e-9 && abs(corner[0].maxY - 0.05) < 1e-9)
+    }
+
+    /// What fast OCR read on rendered screens (`bench/screens`) of made-up keys that then stayed on stream.
+    @Test func hidesKeysWhosePrefixOrInsideWasMisread() {
+        for (line, from) in [
+            // `_` read as a space, in every prefix that has one.
+            ("sk live FAKEptiXWZtVms415M5iJb%vM", "sk"), ("sk test FAKEkNyoDQCThKenlNbN3dLp", "sk"),
+            ("sk live FAKEQyATdvqOfOxqpDoKqPIv", "sk"),
+            ("npm FAKEHH5nztrlzLw31455X39y19uDWf NxdJJtrlYq", "npm"), ("hf FAKElmiAIyvzAqzxHQwnLSf ikdtr18YQIXyE", "hf"),
+            ("live 667972410 FAKEH83Mlu jF4QoG3Lpadf cgbWtvhI", "live"), ("glpat-FAKEOz4sIYNbaf nlMQuQ", "glpat"),
+            // A letter dropped, a symbol read inside the key, `://` misread, a colon misread.
+            ("AIzaFAKEv5xDkj4oGRFSV708zbg7 G4YhmP069", "AIza"),
+            ("bk-iJrc j-F4KE<ciKVZE2ACiyQDIHYL6]YBOD4qVI'QYlihuGn8C3DlQQrziJclI=ki'JbLZQ3BGFTrISCRnvR105LiiriD", "bk"),
+            ("CI sk-FAKESip,.OlIUc3 jACUI)bx jMb9t6aOlxvLOzJf4wl)J71ABx64wW8RI", "sk-"),
+            ("postgres'.Ilapp'.FAKEw36h5iU46zNzBvAw@db.example.com.'5432lapp", "postgres"),
+            ("const apiKey'. FAKEI2qLBf9", "apiKey"),
+            ("H Authorizatioii'. Bearer eyJFAKEvU89811Y4kOf HXTSov69K9yU16L", "Bearer")] {
+            let found = detector.ocrRanges(in: line, hidesPersonalInfo: false)
+            #expect(found.endsInCredential, "\(line)")
+            let start = found.ranges.map(\.lowerBound).min() ?? line.endIndex
+            #expect(start <= line.range(of: from)!.lowerBound, "\(line)")
+        }
+        #expect(detector.secretLabelRange(in: "apiKey'.") != nil)
+        #expect(detector.opensPrivateKey("-BEGIN OPENSSH PRIVATE KEY-") && !detector.opensPrivateKey("-END OPENSSH PRIVATE KEY-"))
+        #expect(detector.ocrRanges(in: "BEGIN OPENSSH PRIVATE KEY", hidesPersonalInfo: false).endsInCredential)
+    }
+
+    @Test func leavesOrdinaryLinesThatLookLikeAKeysPrefix() {
+        for line in ["npm ERR! peerOptional typescript@5 from the project", "npm warn deprecated inflight@1.0.6 This module is not supported",
+                     "live 1200 viewers and 34 new followers today", "hf download Qwen 7B Instruct to the models folder", "sk test suite passed in 41 seconds",
+                     "postgres:16@sha256:9049cbbfe38830c3a8ef49321709529", "a bearer of good news in 2026", "begin a private key rotation",
+                     "const total = items.map<Item>(x => x.price * 1.2)", "it's 40% faster than last year's build", "ghosts in the machine 2",
+                     "choose a new 'password'. Then sign in again"] {
+            #expect(detector.ocrRanges(in: line, hidesPersonalInfo: false).ranges.isEmpty, "\(line)")
+        }
     }
 
     @Test func rejectsNearMissesAndInvalidCards() {

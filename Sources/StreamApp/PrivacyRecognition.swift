@@ -49,6 +49,7 @@ extension PrivacyScanner {
             }
             let found = detector.ocrRanges(in: text, hidesPersonalInfo: hidesPersonalInfo)
             record.line.endsInCredential = found.endsInCredential
+            record.line.opensPrivateKey = found.endsInCredential && detector.opensPrivateKey(text)
             for range in found.ranges {
                 // A detected secret must never pass unredacted: if Vision cannot localize the
                 // matched range, hide the whole recognized line instead.
@@ -186,6 +187,8 @@ extension PrivacyScanner {
         var secret: CGRect?
         /// The line's text ends in a credential (its secret runs to the line's end).
         var endsInCredential = false
+        /// The line is a private key's header, so the key is on the rows below.
+        var opensPrivateKey = false
         /// Parts of the line (split at window edges) that could be the wrapped remainder of a secret.
         var continuations: [CGRect] = []
         var rawStartCouldContinue: Bool?
@@ -203,7 +206,8 @@ extension PrivacyScanner {
     /// token-like row directly below that starts at (or left of) the start of the secret's text — or
     /// of a label just left of it — is hidden too, and so on down. Fast OCR interpolates sub-range boxes
     /// across a whole observation, so a line joined with another window's text can place the secret's
-    /// start too far left: a row starting left of the secret's middle also continues it. Geometry comes
+    /// start too far left: a row starting left of the secret's middle also continues it. "Directly" is
+    /// one text height, or 1.3 below a private key's header: a line of capitals reads as a low box. Geometry comes
     /// from the secret, label and continuation text itself, never from text of another window joined into the line.
     static func contextualRedactions(_ input: [OCRLine], aspect: CGFloat) -> [CGRect] {
         var lines = input
@@ -256,7 +260,7 @@ extension PrivacyScanner {
             }.min().map { min($0, l.minX) } ?? l.minX
             let candidates = lines.indices.flatMap { below in
                 lines[below].continuations.filter { b in
-                    b.maxY <= l.midY && l.minY - b.maxY < l.height && b.minX <= max(rowStart + 1.5 * unit, l.midX) && b.maxX > rowStart
+                    b.maxY <= l.midY && l.minY - b.maxY < (lines[index].opensPrivateKey ? 1.3 : 1) * l.height && b.minX <= max(rowStart + 1.5 * unit, l.midX) && b.maxX > rowStart
                 }.map { (line: below, box: $0) }
             }
             guard let nearest = candidates.max(by: { $0.box.maxY < $1.box.maxY }) else { continue }

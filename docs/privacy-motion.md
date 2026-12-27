@@ -6,11 +6,10 @@ The floating-point expression, minimum sample count, contrast checks, candidate 
 
 ## Reproduction on macOS
 
-Run in isolated copies of the source tree. For the baseline at `d8e4f5f`, copy only [PrivacyMotionBenchmark.swift](../Tests/StreamAppTests/PrivacyMotionBenchmark.swift) into its test target. The new differential tests require the optimized source. The evaluation writes PNGs to fixed paths under `/tmp`. Redirect them in each scratch copy to avoid collisions.
+Run in isolated copies of the source tree. For the baseline at `d8e4f5f`, copy only [PrivacyMotionBenchmark.swift](../Tests/StreamAppTests/PrivacyMotionBenchmark.swift) into its test target. The new differential tests require the optimized source. The evaluation writes its PNGs beside the JSON it is given.
 
 ```sh
 python3 scripts/build-aec.py
-sed -i '' "s|/tmp/privacy-eval-|$PWD/privacy-eval-|" Tests/StreamAppTests/PrivacyEvaluation.swift
 STREAMAPP_MOTION_BENCH=1 swift test -c release --no-parallel --filter PrivacyMotionBenchmark
 swift test -c release --no-parallel --filter Privacy
 STREAMAPP_PRIVACY_EVAL="$PWD/eval.json" swift test -c release --no-parallel --filter PrivacyEvaluation

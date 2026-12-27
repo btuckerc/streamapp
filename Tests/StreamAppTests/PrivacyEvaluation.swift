@@ -12,18 +12,18 @@ struct PrivacyEvaluation {
     private static let width = 1662
     private static let height = 1080
     private static let scale: CGFloat = 1.0992
-    private static let fps = 30
+    static let fps = 30
     /// Frames rendered past each scenario so its last scored frames get the scans live capture would give them.
-    private static let tail = 24
+    static let tail = 24
     private static let key = "typesafe_api_key=tsk_ofX3Mj6jCivpabCET7zqLTDbgReW1e5klmFurN2_97252abae7b329dc379090a52930395cf4218f08b1289aaf9dfbce07e1950e9f"
     private static let openrouter = "OPENROUTER_API_KEY=sk-or-v1-" + String(repeating: "aB3cD4eF", count: 8)
     private static let aws = "aws_secret_access_key = Zq8vT3mP0xL7cW2nB5yHr4Ks9Df1Gj6"
 
-    private struct Cell { let rect: CGRect; let secret: Bool }
-    private struct SceneFrame { let frame: ScreenFrame; let cells: [Cell] }
+    struct Cell { let rect: CGRect; let secret: Bool }
+    struct SceneFrame { let frame: ScreenFrame; let cells: [Cell] }
     /// One frame of the synthetic terminal: its lines (text, holds a secret value), window frame in
     /// points, opacity, and content scrolled up by `scroll` points.
-    private struct Layout {
+    struct Layout {
         var lines: [(String, Bool)]
         var x: CGFloat = 240, y: CGFloat = 180, w: CGFloat = 1040, h: CGFloat = 620
         var alpha: CGFloat = 1, scroll: CGFloat = 0
@@ -31,13 +31,13 @@ struct PrivacyEvaluation {
         var sidebar = false, secondWindow = false
     }
     /// Misses are empty OCR results on changed input; failures publish no result.
-    private struct Scenario {
+    struct Scenario {
         let name: String; let duration: Int
         var missed: Set<Int> = [], failed: Set<Int> = []
         var phase = 0, completion: Double? = nil
         let make: (Int) -> Layout
     }
-    private struct Row: Encodable {
+    struct Row: Encodable {
         let scenario: String; let policy: String; let delay: Double
         let leakFrames: Int; let leakCharFrames: Int; let firstLeak: Int?; let lastLeak: Int?
         let benignCovered: Double; let meanArea: Double; let maxArea: Double; let meanExcess: Double; let maxExcess: Double
@@ -221,10 +221,10 @@ struct PrivacyEvaluation {
         return result
     }
 
-    private func pixelBuffer() throws -> CVPixelBuffer {
+    private func pixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
         var result: CVPixelBuffer?
         let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferCGImageCompatibilityKey as String: true]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, Self.width, Self.height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, attrs as CFDictionary, &result) == kCVReturnSuccess,
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, attrs as CFDictionary, &result) == kCVReturnSuccess,
               let result else { throw NSError(domain: "PrivacyEvaluation", code: 1) }
         return result
     }
@@ -341,9 +341,9 @@ struct PrivacyEvaluation {
         return result
     }
 
-    private func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
+    func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
         let ci = CIImage(cvPixelBuffer: source); let context = imageContext
-        let result = try pixelBuffer(); context.render(ci, to: result); return result
+        let result = try pixelBuffer(width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source)); context.render(ci, to: result); return result
     }
     private let imageContext = CIContext(options: [.cacheIntermediates: false])
 
@@ -367,10 +367,10 @@ struct PrivacyEvaluation {
         }
     }
 
-    private func recognize(_ scene: [SceneFrame], scenario: Scenario) -> [ScanResult] {
+    func recognize(_ scene: [SceneFrame], scenario: Scenario) -> [ScanResult] {
         let scanner = PrivacyScanner(publish: { _ in }), timeline = PrivacyTimeline()
         scanner.recognized = nil
-        readStats.completionOffsets.removeAll(); readStats.tracker.reset()
+        readStats.completionOffsets.removeAll(); readStats.records.removeAll(); readStats.tracker.reset()
         var scans: [ScanResult] = []; var nextStart = Double(scenario.phase) / 30
         var busyUntil = 0.0, attempt = 0
         var reads: [UInt64: (Bool, Double)] = [:]
@@ -391,6 +391,7 @@ struct PrivacyEvaluation {
                 let start = ProcessInfo.processInfo.systemUptime
                 if let rects = scanner.recognize(item.frame, windows: windows, personal: false, revision: 0) {
                     let elapsed = ProcessInfo.processInfo.systemUptime - start
+                    readStats.records[item.frame.sequence] = scanner.recognized?.records
                     busyUntil = t + (scenario.completion ?? elapsed); nextStart = t + PrivacyScanner.interval
                     if old == nil || !tiles.isEmpty {
                         let region = old != nil && PrivacyScanner.regions(around: tiles, records: old!.records, size: size) != nil
@@ -409,27 +410,33 @@ struct PrivacyEvaluation {
         readStats.values = reads
         return scans
     }
-    private final class ReadStats {
+    final class ReadStats {
         var values: [UInt64: (Bool, Double)] = [:]
         var completionOffsets: [UInt64: Double] = [:]
+        /// What was read in each scanned frame, before any rule was applied.
+        var records: [UInt64: [PrivacyScanner.OCRRecord]] = [:]
         var waiting = false
+        /// The last plan made by the shield as shipped.
+        var plan = PrivacyTimeline.Plan()
         let tracker = PrivacyMotionTracker()
     }
-    private let readStats = ReadStats()
+    let readStats = ReadStats()
 
+    /// The scans finished by the time `frame` is emitted, `delay` after capture.
+    func available(_ scans: [ScanResult], for frame: ScreenFrame, delay: Double) -> [ScanResult] {
+        scans.filter { $0.captured + (readStats.completionOffsets[$0.sequence] ?? .infinity) <= frame.captured + delay }
+    }
     /// Covers the renderer would draw for frame `i` when emitting it `delay` after capture: only scans
     /// finished by then exist.
-    private func covers(_ scene: [SceneFrame], _ i: Int, scans: [ScanResult], policy: String, delay: Double) -> [CGRect] {
+    func covers(_ scene: [SceneFrame], _ i: Int, scans: [ScanResult], policy: String, delay: Double) -> [CGRect] {
         readStats.waiting = false
         let current = scene[i]
-        let available = scans.filter {
-            $0.captured + (readStats.completionOffsets[$0.sequence] ?? .infinity) <= current.frame.captured + delay
-        }
+        let available = available(scans, for: current.frame, delay: delay)
         if policy == "none" { return [] }
         if policy == "replacement" {
             let plan = PrivacyTimeline.plan(for: current.frame, previous: i > 0 ? scene[i - 1].frame : nil,
                 next: i + 1 < scene.count ? scene[i + 1].frame : nil, scans: available, tracker: readStats.tracker)
-            readStats.waiting = plan.waiting
+            readStats.waiting = plan.waiting; readStats.plan = plan
             return plan.boxes + plan.uncertainRows + plan.guards
         }
         let plan = PrivacyLegacyEvaluation.plan(for: current.frame, previous: i > 0 ? scene[i - 1].frame : nil,
@@ -438,7 +445,9 @@ struct PrivacyEvaluation {
     }
 
     /// Scores the first `scene.count - tail` frames; the tail only supplies later scans, as live capture would.
-    private func metrics(_ scene: [SceneFrame], scans: [ScanResult], policy: String, delay: Double, name: String) -> Row {
+    /// `each` sees the covers drawn over every scored frame that is shown.
+    func metrics(_ scene: [SceneFrame], scans: [ScanResult], policy: String, delay: Double, name: String,
+                 each: (Int, [CGRect]) -> Void = { _, _ in }) -> Row {
         var leaks = 0, leakChars = 0, first: Int?, last: Int?, benignCovered = 0, benignTotal = 0
         var area = 0.0, maxArea = 0.0, excess = 0.0, maxExcess = 0.0
         var cpu = 0.0, durations: [Double] = [], maxRectangles = 0
@@ -458,13 +467,14 @@ struct PrivacyEvaluation {
             durations.append((ProcessInfo.processInfo.systemUptime - started) * 1000)
             maxRectangles = max(maxRectangles, drawn.count)
             if readStats.waiting { waiting += 1; continue }
+            each(i, drawn)
             let secret = current.cells.filter(\.secret), benign = current.cells.filter { !$0.secret }
             let leaked = secret.filter { coverage($0.rect, by: drawn) < 0.9 }.count
             leakChars += leaked
             if leaked > 0 { leaks += 1; first = first ?? i; last = i }
             benignCovered += benign.filter { coverage($0.rect, by: drawn) >= 0.5 }.count
             benignTotal += benign.count
-            let (covered, outside) = Self.rasterArea(drawn, gold: secret.map { $0.rect.insetBy(dx: -6, dy: -6) })
+            let (covered, outside) = Self.rasterArea(drawn, gold: secret.map { $0.rect.insetBy(dx: -6, dy: -6) }, size: current.frame.geometry.size)
             area += covered; maxArea = max(maxArea, covered)
             excess += outside; maxExcess = max(maxExcess, outside)
         }
@@ -483,9 +493,9 @@ struct PrivacyEvaluation {
     }
 
     /// Screen fractions covered by the union of `covers`, and covered outside the union of `gold`, on a 4 px grid.
-    private static func rasterArea(_ covers: [CGRect], gold: [CGRect]) -> (Double, Double) {
+    private static func rasterArea(_ covers: [CGRect], gold: [CGRect], size: CGSize) -> (Double, Double) {
         guard !covers.isEmpty else { return (0, 0) }
-        let step = 4, cols = width / step, rows = height / step
+        let step = 4, cols = Int(size.width) / step, rows = Int(size.height) / step
         var grid = [UInt8](repeating: 0, count: cols * rows)
         func paint(_ rects: [CGRect], _ bit: UInt8) {
             for r in rects {
@@ -501,7 +511,7 @@ struct PrivacyEvaluation {
         return (Double(covered) / Double(grid.count), Double(outside) / Double(grid.count))
     }
 
-    private func coverage(_ rect: CGRect, by boxes: [CGRect]) -> Double {
+    func coverage(_ rect: CGRect, by boxes: [CGRect]) -> Double {
         let area = rect.width * rect.height
         guard area > 0 else { return 0 }
         // Rectangular union coverage by sweep in x; cells are tiny and policy boxes are few.
@@ -518,7 +528,8 @@ struct PrivacyEvaluation {
     }
 
     private func writePNG(scene: SceneFrame, covers: [CGRect], name: String) throws {
-        let url = URL(fileURLWithPath: "/tmp/privacy-eval-\(name).png")
+        let results = URL(fileURLWithPath: ProcessInfo.processInfo.environment["STREAMAPP_PRIVACY_EVAL"]!)
+        let url = results.deletingPathExtension().appendingPathExtension("\(name).png")
         let image = CIImage(cvPixelBuffer: scene.frame.buffer); let ci = CIContext()
         guard let source = ci.createCGImage(image, from: CGRect(x: 0, y: 0, width: Self.width, height: Self.height)),
               let context = CGContext(data: nil, width: Self.width, height: Self.height, bitsPerComponent: 8,
