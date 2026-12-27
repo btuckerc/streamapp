@@ -366,52 +366,58 @@ final class AudioMixer: @unchecked Sendable {
             if processingEnabled && start >= 0 && start >= nextBlock { prepareEchoBlock(at: start) }
             let end = processingEnabled && start >= 0 ? min(frames, offset + Int(nextBlock - start)) :
                 (processingEnabled && start < 0 ? min(frames, offset + Int(-start)) : frames)
-            for frame in offset..<end {
-            let position = cursor + Int64(frame)
-            let micPosition = position - micOffset
-            let sysPosition = position - sysOffset
-            let micIndex = Int(max(0, micPosition) % Int64(Self.capacity)) * 2
-            let sysIndex = Int(max(0, sysPosition) % Int64(Self.capacity)) * 2
-            let micSignal = synthetic ? Float(sin(Double(micPosition) * 2 * .pi * 440 / 48_000) * 0.12) : 0
-            let sysSignal = synthetic ? Float(sin(Double(sysPosition) * 2 * .pi * 880 / 48_000) * 0.08) : 0
-            let cleanedOffset = Int(micPosition - cleanedStart) * 2
-            let useCleaned = processingEnabled && cleanedStart >= 0 && cleanedOffset >= 0 && cleanedOffset < 960
-            var micLeft = micPosition < 0 ? 0 : (synthetic ? micSignal : (useCleaned ? cleanedBlock[cleanedOffset] : microphone[micIndex])) * micGain
-            var micRight = micPosition < 0 ? 0 : (synthetic ? micSignal : (useCleaned ? cleanedBlock[cleanedOffset + 1] : microphone[micIndex + 1])) * micGain
-            if c.microphoneCompressionEnabled && micGain > 0 {
-                let compressed = microphoneCompressor.process(left: micLeft, right: micRight)
-                micLeft = compressed.left; micRight = compressed.right
-                minimumGain = min(minimumGain, compressed.gain)
-            }
-            var sysLeft = sysPosition < 0 ? 0 : (synthetic ? sysSignal : system[sysIndex]) * sysGain
-            var sysRight = sysPosition < 0 ? 0 : (synthetic ? sysSignal : system[sysIndex + 1]) * sysGain
-            if ducking {
-                let duck = ducker.process(trigger: max(abs(micLeft), abs(micRight)), duckedGain: duckedGain)
-                sysLeft *= duck; sysRight *= duck
-            }
-            micPeak = max(micPeak, abs(micLeft), abs(micRight))
-            sysPeak = max(sysPeak, abs(sysLeft), abs(sysRight))
-            micState.process(left: micLeft, right: micRight, into: microphoneLoudness)
-            sysState.process(left: sysLeft, right: sysRight, into: systemLoudness)
-            let sumLeft = micLeft + sysLeft
-            let sumRight = micRight + sysRight
-            let linkedPeak = max(abs(sumLeft), abs(sumRight))
-            let desiredGain = linkedPeak > 0.89125 ? 0.89125 / linkedPeak : 1
-            if desiredGain < outputProtectionGain {
-                outputProtectionGain = desiredGain
-            } else {
-                outputProtectionGain += (1 - outputProtectionGain) * outputProtectionRelease
-                outputProtectionGain = min(outputProtectionGain, desiredGain)
-            }
-            minimumLimiterGain = min(minimumLimiterGain, outputProtectionGain)
-            let outLeft = sumLeft * outputProtectionGain
-            let outRight = sumRight * outputProtectionGain
-            destination[frame * 2] = outLeft
-            destination[frame * 2 + 1] = outRight
-            outputState.process(left: outLeft, right: outRight, into: outputLoudness)
-            outputPeak = max(outputPeak, abs(outLeft), abs(outRight))
-            if micPosition >= 0 { microphone[micIndex] = 0; microphone[micIndex + 1] = 0 }
-            if sysPosition >= 0 { system[sysIndex] = 0; system[sysIndex + 1] = 0 }
+            // Borrow only after prepareEchoBlock has read the raw microphone ring.
+            // End both exclusive accesses before preparing the next block.
+            microphone.withUnsafeMutableBufferPointer { microphone in
+                system.withUnsafeMutableBufferPointer { system in
+                    for frame in offset..<end {
+                        let position = cursor + Int64(frame)
+                        let micPosition = position - micOffset
+                        let sysPosition = position - sysOffset
+                        let micIndex = Int(max(0, micPosition) % Int64(Self.capacity)) * 2
+                        let sysIndex = Int(max(0, sysPosition) % Int64(Self.capacity)) * 2
+                        let micSignal = synthetic ? Float(sin(Double(micPosition) * 2 * .pi * 440 / 48_000) * 0.12) : 0
+                        let sysSignal = synthetic ? Float(sin(Double(sysPosition) * 2 * .pi * 880 / 48_000) * 0.08) : 0
+                        let cleanedOffset = Int(micPosition - cleanedStart) * 2
+                        let useCleaned = processingEnabled && cleanedStart >= 0 && cleanedOffset >= 0 && cleanedOffset < 960
+                        var micLeft = micPosition < 0 ? 0 : (synthetic ? micSignal : (useCleaned ? cleanedBlock[cleanedOffset] : microphone[micIndex])) * micGain
+                        var micRight = micPosition < 0 ? 0 : (synthetic ? micSignal : (useCleaned ? cleanedBlock[cleanedOffset + 1] : microphone[micIndex + 1])) * micGain
+                        if c.microphoneCompressionEnabled && micGain > 0 {
+                            let compressed = microphoneCompressor.process(left: micLeft, right: micRight)
+                            micLeft = compressed.left; micRight = compressed.right
+                            minimumGain = min(minimumGain, compressed.gain)
+                        }
+                        var sysLeft = sysPosition < 0 ? 0 : (synthetic ? sysSignal : system[sysIndex]) * sysGain
+                        var sysRight = sysPosition < 0 ? 0 : (synthetic ? sysSignal : system[sysIndex + 1]) * sysGain
+                        if ducking {
+                            let duck = ducker.process(trigger: max(abs(micLeft), abs(micRight)), duckedGain: duckedGain)
+                            sysLeft *= duck; sysRight *= duck
+                        }
+                        micPeak = max(micPeak, abs(micLeft), abs(micRight))
+                        sysPeak = max(sysPeak, abs(sysLeft), abs(sysRight))
+                        micState.process(left: micLeft, right: micRight, into: microphoneLoudness)
+                        sysState.process(left: sysLeft, right: sysRight, into: systemLoudness)
+                        let sumLeft = micLeft + sysLeft
+                        let sumRight = micRight + sysRight
+                        let linkedPeak = max(abs(sumLeft), abs(sumRight))
+                        let desiredGain = linkedPeak > 0.89125 ? 0.89125 / linkedPeak : 1
+                        if desiredGain < outputProtectionGain {
+                            outputProtectionGain = desiredGain
+                        } else {
+                            outputProtectionGain += (1 - outputProtectionGain) * outputProtectionRelease
+                            outputProtectionGain = min(outputProtectionGain, desiredGain)
+                        }
+                        minimumLimiterGain = min(minimumLimiterGain, outputProtectionGain)
+                        let outLeft = sumLeft * outputProtectionGain
+                        let outRight = sumRight * outputProtectionGain
+                        destination[frame * 2] = outLeft
+                        destination[frame * 2 + 1] = outRight
+                        outputState.process(left: outLeft, right: outRight, into: outputLoudness)
+                        outputPeak = max(outputPeak, abs(outLeft), abs(outRight))
+                        if micPosition >= 0 { microphone[micIndex] = 0; microphone[micIndex + 1] = 0 }
+                        if sysPosition >= 0 { system[sysIndex] = 0; system[sysIndex + 1] = 0 }
+                    }
+                }
             }
             offset = end
         }
