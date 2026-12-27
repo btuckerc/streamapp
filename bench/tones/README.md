@@ -6,8 +6,9 @@ absolute path of your own trusted build. Unset it to disable acceleration.
 The normal app build and Swift package have no dependency on this directory.
 
 From the checkout root with Blood 0.0.24 or 0.0.23 on PATH, run these synthetic checks.
-On Linux x86-64 the 0.0.24 build took 88,168 bytes versus 92,184 with
-0.0.23 for the same source at `4590e61`.
+With burst detection on Linux x86-64 the 0.0.24 standalone build took
+92,264 bytes versus 92,184 with 0.0.23. The shared five-project 0.0.24
+library remained 161,896 bytes with the additional export.
 The temporary directory can be removed after use.
 
 ```sh
@@ -35,6 +36,15 @@ python3 -IB bench/test_packet_times.py
 python3 -IB bench/test_cadence.py
 python3 -I bench/tones/test_tones.py --benchmark
 ```
+
+For raw PCM with at least 512 complete windows the optional
+`streamapp_bursts_v1` export takes f64 powers and a writable u64 edge
+buffer, each followed by its length. It returns one plus the count of
+written start/end indices (exclusive ends). Zero requests normal Python
+grouping, including when the buffer is too small. A strict majority of
+zeros gives an exact zero median, so the threshold is 2% of peak power.
+Peaks at or below 1,000 produce no bursts. Python still computes the
+centroids in their original order. Older libraries keep working.
 
 The single-frequency Goertzel exports take an input pointer and u64 element count, an f64
 coefficient, then an output pointer and u64 capacity. They return the number

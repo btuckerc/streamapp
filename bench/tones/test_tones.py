@@ -129,6 +129,35 @@ class ToneTests(unittest.TestCase):
             expected = tones.window_powers(list(samples), coefficient, 96)
             self.assertEqual(tones.pcm_window_powers(samples.tobytes(), coefficient), expected)
 
+    def test_sparse_pcm_and_dense_fallback(self):
+        for size in (511, 512, 513, 2048):
+            samples = array.array('h', [0]) * (size * 96 + 7)
+            for stride in (size, 65, 4, 1):
+                for index in range(0, size, stride):
+                    samples[index * 96] = -32768
+                samples[size * 96 - 1] = 32767
+                with patch.object(tones, '_library', None):
+                    expected = media.tone_onsets(samples)
+                raw = samples.tobytes() + b'x'
+                self.assertEqual(media.tone_onsets(raw, raw_pcm=True), expected)
+
+    @unittest.skipUnless(hasattr(LIB, 'streamapp_bursts_v1'), 'needs burst ranges')
+    def test_native_range_boundaries(self):
+        import ctypes as c
+        def project(values):
+            return tones._bursts(LIB, (c.c_double * len(values))(*values))
+        self.assertEqual(LIB.blood_thread_enter(), 0)
+        try:
+            self.assertEqual(project([1000., 0., 0.]).ranges, [])
+            powers = [50000., 1000., math.nextafter(1000., 0.)] + [0.] * 6 + [1000.]
+            self.assertEqual(project(powers).ranges, [(0, 2), (9, 10)])
+            self.assertIsNone(project([0., 2000.] * 2))  # Exactly half silent.
+            self.assertIsNone(project([0., 0., 2000.] * 9))  # Edge buffer exhausted.
+            for invalid in (math.nan, math.inf, -1.):
+                self.assertIsNone(project([invalid, 0., 0.]))
+        finally:
+            LIB.blood_thread_leave()
+
     def test_silent_windows_with_nonfinite_coefficient(self):
         samples = array.array('h', [0]) * 384
         for coefficient in (math.nan, math.inf, -math.inf):

@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .tones import cadence, pcm_window_powers, window_powers
+    from .tones import BurstRanges, cadence, pcm_window_powers, window_powers
     from .tones.masked import GrayFrames, masked_means, packed_means
 else:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from tones import cadence, pcm_window_powers, window_powers
+        from tones import BurstRanges, cadence, pcm_window_powers, window_powers
         from tones.masked import GrayFrames, masked_means, packed_means
     finally:
         sys.path.pop(0)
@@ -197,11 +197,20 @@ def decode_gray(path: Path) -> GrayFrames:
     return GrayFrames(raw, GRID_W * GRID_H)
 
 
+def _burst_onset(power, first, end, rate):
+    group = range(first, end)
+    total = sum(power[k] for k in group)
+    centre = sum((k + 0.5) * power[k] for k in group) / total * TONE_WINDOW / rate
+    return centre - 0.005  # 10 ms Hann burst: its energy centroid is 5 ms after onset
+
+
 def tone_onsets(samples: array.array | bytes, rate: int = 48_000, *, raw_pcm: bool = False) -> list[float]:
     """2 kHz burst times in seconds. raw_pcm selects FFmpeg's signed 16-bit bytes."""
     coeff = 2 * math.cos(2 * math.pi * 2000 / rate)
-    power = (pcm_window_powers(samples, coeff) if raw_pcm
+    power = (pcm_window_powers(samples, coeff, bursts=True) if raw_pcm
              else window_powers(samples, coeff, TONE_WINDOW))
+    if isinstance(power, BurstRanges):
+        return [_burst_onset(power.powers, i, j, rate) for i, j in power.ranges]
     if not power: return []
     peak = max(power)
     if peak <= 1e3: return []
@@ -215,10 +224,7 @@ def tone_onsets(samples: array.array | bytes, rate: int = 48_000, *, raw_pcm: bo
         if value < threshold or i < j: continue
         j = i + 1
         while j < len(power) and power[j] >= threshold: j += 1
-        group = range(i, j)
-        total = sum(power[k] for k in group)
-        centre = sum((k + 0.5) * power[k] for k in group) / total * TONE_WINDOW / rate
-        onsets.append(centre - 0.005)  # 10 ms Hann burst: its energy centroid is 5 ms after onset
+        onsets.append(_burst_onset(power, i, j, rate))
     return onsets
 
 

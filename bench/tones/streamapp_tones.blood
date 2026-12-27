@@ -305,3 +305,32 @@ pub fn streamapp_frame_gaps(pts: [f64], threshold: f64, mut over: [u64], mut lar
     largest[0] = peak
     count + 1
 }
+
+// A strict majority of exact zeros fixes both median ranks at zero.
+// Return one plus the number of edge slots written, or zero to request
+// ordinary median and grouping in Python. Keep centroid sums in Python.
+@export("streamapp_bursts_v1")
+pub fn bursts(powers: [f64], mut edges: [u64]) -> u64 {
+    let peak = 0.0f64
+    let zeros = 0u64
+    for i in 0..powers.len {
+        let v = powers[i]
+        if !(v >= 0.0f64 && v <= 1.0e30f64) { return 0 }
+        if v == 0.0f64 { zeros += 1 }
+        if v > peak { peak = v }
+    }
+    if peak <= 1000.0f64 { return 1 }
+    if zeros <= powers.len / 2 { return 0 }
+    let threshold = peak * 0.02f64
+    let i = 0u64
+    let count = 0u64
+    while i < powers.len {
+        if powers[i] < threshold { i += 1; continue }
+        if count + 2 > edges.len { return 0 }
+        edges[count] = i
+        while i < powers.len && powers[i] >= threshold { i += 1 }
+        edges[count + 1] = i
+        count += 2
+    }
+    count + 1
+}

@@ -2,6 +2,7 @@
 import array
 import math
 import os
+from typing import NamedTuple
 
 
 def _load(path):
@@ -39,7 +40,34 @@ def _calculate(samples, coefficient, windows):
     return _run(lib, c.byref(source), len(samples), coefficient, windows)
 
 
-def _run(lib, source, size, coefficient, windows):
+class BurstRanges(NamedTuple):
+    powers: object
+    ranges: list[tuple[int, int]]
+
+
+def _bursts(lib, powers):
+    """Called on an entered Blood thread with a private power buffer."""
+    import ctypes as c
+    fn = getattr(lib, 'streamapp_bursts_v1', None)
+    if fn is None:
+        return None
+    fn.argtypes = [c.c_void_p, c.c_uint64, c.c_void_p, c.c_uint64]
+    fn.restype = c.c_uint64
+    # Allow one burst per 64 windows. Dense audio uses the normal path.
+    edges = (c.c_uint64 * max(16, len(powers) // 32))()
+    used = fn(powers, len(powers), edges, len(edges)) - 1
+    if used < 0 or used > len(edges) or used % 2:
+        return None
+    ranges = []
+    for i in range(0, used, 2):
+        start, end = edges[i], edges[i + 1]
+        if not start < end <= len(powers) or (ranges and start <= ranges[-1][1]):
+            return None
+        ranges.append((start, end))
+    return BurstRanges(powers, ranges)
+
+
+def _run(lib, source, size, coefficient, windows, *, bursts=False):
     import ctypes as c
     count = size // 96 if windows else 1
     if not count:
@@ -50,6 +78,10 @@ def _run(lib, source, size, coefficient, windows):
         return None
     try:
         written = fn(source, size, coefficient, output, count)
+        if written == count and bursts and count >= 512:
+            sparse = _bursts(lib, output)
+            if sparse is not None:
+                return sparse
     finally:
         lib.blood_thread_leave()
     if written != count:
@@ -63,8 +95,8 @@ _BLOCK_WINDOWS = 64
 _ZERO_BLOCK = bytes(2 * 96 * _BLOCK_WINDOWS)
 
 
-def pcm_window_powers(pcm: bytes, coefficient: float):
-    """Use complete 96-sample windows of FFmpeg's signed 16-bit output."""
+def pcm_window_powers(pcm: bytes, coefficient: float, *, bursts=False):
+    """Return complete 96-sample powers, or BurstRanges when requested and available."""
     size = len(pcm) // 2
     if size < 96:
         return []
@@ -76,7 +108,7 @@ def pcm_window_powers(pcm: bytes, coefficient: float):
         # are samples, not terminators. The ABI takes an explicit length.
         source = c.c_char_p(pcm)
         if c.cast(source, c.c_void_p).value % c.alignment(c.c_int16) == 0:
-            values = _run(lib, source, size, coefficient, True)
+            values = _run(lib, source, size, coefficient, True, bursts=bursts)
             if values is not None:
                 return values
 
