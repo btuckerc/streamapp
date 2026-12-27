@@ -45,6 +45,47 @@ struct PrivacySparseScoreTests {
         return (Float(ab) / count - ma * mb) / (va * vb).squareRoot()
     }
 
+    @Test func exactEdgeSignatures() throws {
+        let frame = try PrivacyMotionBenchmark().frame([], width: 352)
+        let pitch = CVPixelBufferGetBytesPerRowOfPlane(frame.buffer, 0)
+        func check(_ width: Int, _ height: Int, pixel: (Int, Int) -> UInt8) throws {
+            try #require(CVPixelBufferLockBaseAddress(frame.buffer, []) == kCVReturnSuccess)
+            do {
+                defer { CVPixelBufferUnlockBaseAddress(frame.buffer, []) }
+                let pixels = CVPixelBufferGetBaseAddressOfPlane(frame.buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<height {
+                    for x in 0..<width { pixels[(y + 7) * pitch + x + 3] = pixel(x, y) }
+                }
+            }
+            let rect = CGRect(x: 3, y: 7, width: width, height: height)
+            let patch = try #require(PrivacyRowPatch(frame: frame, rect: rect))
+            let expected = samples(patch)
+            #expect(patch.bounds == rect)
+            #expect(patch.sourceStride == pitch)
+            #expect(patch.rows.elementsEqual(expected.map(\.row)))
+            #expect(patch.offsets.elementsEqual(expected.map { $0.row * pitch + $0.column }))
+            #expect(patch.values.elementsEqual(expected.map(\.value)))
+            #expect(patch.sum == expected.reduce(0) { $0 + $1.value })
+            #expect(patch.sumSquares == expected.reduce(0) { $0 + $1.value * $1.value })
+        }
+
+        for width in [2, 16, 17, 18, 32, 33, 117] {
+            for step: UInt8 in [0, 8, 9, 255] {
+                try check(width, 11) { x, _ in x.isMultiple(of: 2) ? 0 : step }
+            }
+        }
+        // The fourth lane wins ties against the first lane in a later group or row.
+        try check(17, 2) { x, y in y == 0 ? (x == 4 ? 255 : 0) : (x == 0 ? 255 : 0) }
+        var seed: UInt32 = 9
+        for k in 0..<512 {
+            try check(2 + (k * 37) % 313, 2 + (k * 11) % 97) { _, _ in
+                seed = seed &* 1664525 &+ 1013904223
+                let value = UInt8(seed >> 24)
+                return k.isMultiple(of: 2) ? value : value % 33
+            }
+        }
+    }
+
     @Test func exactScores() throws {
         let fixture = PrivacyMotionBenchmark()
         let frame = try fixture.frame([464])

@@ -14,6 +14,7 @@ final class PrivacyRowPatch: @unchecked Sendable {
     let rows: ContiguousArray<Int>, offsets: ContiguousArray<Int>, values: ContiguousArray<Int>
     let sourceStride: Int
     let sum: Int, sumSquares: Int
+
     init?(frame: ScreenFrame, rect: CGRect) {
         let r = rect.integral.intersection(frame.geometry.bounds)
         guard !r.isNull, r.width >= 2, r.height >= 2,
@@ -33,14 +34,54 @@ final class PrivacyRowPatch: @unchecked Sendable {
         var rows = ContiguousArray<Int>(), offsets = ContiguousArray<Int>(), values = ContiguousArray<Int>()
         var sum = 0, sumSquares = 0
         let cellHeight = max(2, height / 4)
-        data.withUnsafeBufferPointer { b in
+        data.withUnsafeBufferPointer { buffer in
+            let b = buffer.baseAddress! // Both dimensions are at least two.
             for cy in Swift.stride(from: 0, to: height, by: cellHeight) {
+                let endY = min(height, cy + cellHeight)
                 for cx in Swift.stride(from: 0, to: width - 1, by: 16) {
                     var best = -1, strongest = 8
-                    for y in cy..<min(height, cy + cellHeight) {
-                        for x in cx..<min(width - 1, cx + 16) {
-                            let g = abs(Int(b[y * width + x + 1]) - Int(b[y * width + x]))
-                            if g > strongest { strongest = g; best = y * width + x }
+                    if cx + 16 < width {
+                        // Sixteen differences need seventeen pixels. Search every fourth edge
+                        // independently, then break ties by the original row-major index.
+                        var strength0 = 8, index0 = Int.max
+                        var strength1 = 8, index1 = Int.max
+                        var strength2 = 8, index2 = Int.max
+                        var strength3 = 8, index3 = Int.max
+                        for y in cy..<endY {
+                            let base = y &* width &+ cx
+                            for group in 0..<4 {
+                                let i = base &+ (4 &* group)
+                                let a0 = Int(b[i]), a1 = Int(b[i &+ 1]), a2 = Int(b[i &+ 2])
+                                let a3 = Int(b[i &+ 3]), a4 = Int(b[i &+ 4])
+                                let g0 = abs(a0 &- a1)
+                                if g0 > strength0 { strength0 = g0; index0 = i }
+                                let g1 = abs(a1 &- a2)
+                                if g1 > strength1 { strength1 = g1; index1 = i &+ 1 }
+                                let g2 = abs(a2 &- a3)
+                                if g2 > strength2 { strength2 = g2; index2 = i &+ 2 }
+                                let g3 = abs(a3 &- a4)
+                                if g3 > strength3 { strength3 = g3; index3 = i &+ 3 }
+                            }
+                        }
+                        if strength0 > strongest || (strength0 == strongest && index0 < best) {
+                            strongest = strength0; best = index0
+                        }
+                        if strength1 > strongest || (strength1 == strongest && index1 < best) {
+                            strongest = strength1; best = index1
+                        }
+                        if strength2 > strongest || (strength2 == strongest && index2 < best) {
+                            strongest = strength2; best = index2
+                        }
+                        if strength3 > strongest || (strength3 == strongest && index3 < best) {
+                            strongest = strength3; best = index3
+                        }
+                    } else {
+                        for y in cy..<endY {
+                            for x in cx..<(width - 1) {
+                                let i = y * width + x
+                                let g = abs(Int(b[i]) - Int(b[i + 1]))
+                                if g > strongest { strongest = g; best = i }
+                            }
                         }
                     }
                     if best >= 0 {
