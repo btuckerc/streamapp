@@ -84,6 +84,29 @@ class ToneTests(unittest.TestCase):
                     self.assertIsNotNone(tones._calculate(pcm, coeff, False))
         self.assertEqual(amplitudes(array.array('f')), [None] * 3)
 
+    def test_independent_windows_silence_and_remainders(self):
+        coeff = 2 * math.cos(math.tau / 24)
+        for count in range(4, 13):
+            samples = array.array('h', [0]) * (96 * count + 95)
+            for i in range(4, count):
+                samples[96 * i] = -32768 if i % 2 else 32767
+                samples[96 * i + 95] = i * 701
+            samples[-1] = 123
+            # Lists use the original recurrence without either fast path.
+            expected = tones.window_powers(list(samples), coeff, 96)
+            with patch.object(tones, '_library', None):
+                self.assertEqual(tones.window_powers(samples, coeff, 96), expected)
+            if LIB:
+                self.assertEqual(tones._calculate(samples, coeff, True), expected)
+            samples[383] = 1
+            self.assertEqual(tones.window_powers(samples, coeff, 96),
+                             tones.window_powers(list(samples), coeff, 96))
+
+    def test_silent_windows_with_nonfinite_coefficient(self):
+        samples = array.array('h', [0]) * 384
+        for coefficient in (math.nan, math.inf, -math.inf):
+            self.assertTrue(all(math.isnan(p) for p in tones.window_powers(samples, coefficient, 96)))
+
     def test_frequencies(self):
         for index, frequency in enumerate((440, 880, 1500)):
             pcm = array.array('f', (0.5 * math.sin(math.tau * frequency * i / 48000)

@@ -134,8 +134,9 @@ def tone_onsets(samples: array.array, rate: int = 48_000) -> list[float]:
     power = window_powers(samples, coeff, TONE_WINDOW)
     if not power: return []
     peak = max(power)
+    if peak <= 1e3: return []
     floor = statistics.median(power)
-    if peak <= max(floor * 100, 1e3): return []
+    if peak <= floor * 100: return []
     threshold = max(peak * 0.02, floor * 20)
     onsets, i = [], 0
     while i < len(power):

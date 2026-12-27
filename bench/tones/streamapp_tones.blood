@@ -17,7 +17,50 @@ pub fn windows(samples: [i16], coefficient: f64, mut output: [f64]) -> u64 {
     let width = 96u64
     let count = samples.len / width
     if output.len != count { return 0 }
-    for i in 0..count {
+    // Independent windows can advance together without reordering any
+    // operations inside a Goertzel recurrence. Finish the remainder below.
+    let i = 0u64
+    while i + 4 <= count {
+        // An all-zero block starts and ends every recurrence at zero.
+        let first = i * width
+        let end = first + 4 * width
+        let cursor = first
+        while cursor < end && samples[cursor] == 0 { cursor += 1 }
+        if cursor == end {
+            for j in 0..4 { output[i + j] = 0.0f64 }
+            i += 4
+            continue
+        }
+        let a0 = 0.0f64
+        let b0 = 0.0f64
+        let a1 = 0.0f64
+        let b1 = 0.0f64
+        let a2 = 0.0f64
+        let b2 = 0.0f64
+        let a3 = 0.0f64
+        let b3 = 0.0f64
+        for j in 0..width {
+            let offset = first + j
+            let next0 = samples[offset].to_f64() + coefficient * a0 - b0
+            b0 = a0
+            a0 = next0
+            let next1 = samples[offset + width].to_f64() + coefficient * a1 - b1
+            b1 = a1
+            a1 = next1
+            let next2 = samples[offset + 2 * width].to_f64() + coefficient * a2 - b2
+            b2 = a2
+            a2 = next2
+            let next3 = samples[offset + 3 * width].to_f64() + coefficient * a3 - b3
+            b3 = a3
+            a3 = next3
+        }
+        output[i] = a0 * a0 + b0 * b0 - coefficient * a0 * b0
+        output[i + 1] = a1 * a1 + b1 * b1 - coefficient * a1 * b1
+        output[i + 2] = a2 * a2 + b2 * b2 - coefficient * a2 * b2
+        output[i + 3] = a3 * a3 + b3 * b3 - coefficient * a3 * b3
+        i += 4
+    }
+    while i < count {
         let a = 0.0f64
         let b = 0.0f64
         for j in 0..width {
@@ -26,6 +69,7 @@ pub fn windows(samples: [i16], coefficient: f64, mut output: [f64]) -> u64 {
             a = next
         }
         output[i] = a * a + b * b - coefficient * a * b
+        i += 1
     }
     count
 }

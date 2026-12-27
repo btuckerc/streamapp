@@ -37,7 +37,10 @@ python3 -I bench/tones/test_tones.py --benchmark
 The single-frequency Goertzel exports take an input pointer and u64 element count, an f64
 coefficient, then an output pointer and u64 capacity. They return the number
 of f64 powers written. Integer PCM uses complete nonoverlapping 96-sample
-windows. Float PCM uses the entire buffer for each frequency. Python still
+windows. Blood advances four independent windows together, keeping sample
+order within each recurrence. Entirely silent blocks return zero directly.
+Python skips individual silent windows for signed 16-bit PCM with a finite
+float coefficient. Float PCM uses the entire buffer for each frequency. Python still
 computes coefficients, amplitudes, thresholds, grouping and timestamps.
 
 For RMS, `streamapp_energy_v1` takes the same float PCM and output arguments

@@ -53,15 +53,26 @@ def _calculate(samples, coefficient, windows):
     return values if all(map(math.isfinite, values)) else None
 
 
+_SILENCE = array.array('h', [0]) * 96
+
+
 def window_powers(samples, coefficient, width):
     if width == 96:
         values = _calculate(samples, coefficient, windows=True)
         if values is not None:
             return values
+    # The integer PCM recurrence starts from zero in every window. Only
+    # take this shortcut when zero times the coefficient is exactly zero.
+    skip_silence = (width == 96 and type(samples) is array.array and samples.typecode == 'h'
+                    and type(coefficient) is float and math.isfinite(coefficient))
     power = []
     for start in range(0, len(samples) - width + 1, width):
+        window = samples[start:start + width]
+        if skip_silence and window == _SILENCE:
+            power.append(0.0)
+            continue
         s1 = s2 = 0.0
-        for v in samples[start:start + width]:
+        for v in window:
             s1, s2 = v + coefficient * s1 - s2, s1
         power.append(s1 * s1 + s2 * s2 - coefficient * s1 * s2)
     return power
