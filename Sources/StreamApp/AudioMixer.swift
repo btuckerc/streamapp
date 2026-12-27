@@ -468,8 +468,9 @@ final class AudioMixer: @unchecked Sendable {
 final class LoudnessMeter {
     private struct Biquad {
         let b0, b1, b2, a1, a2: Double
-        var z1 = 0.0, z2 = 0.0
-        mutating func process(_ x: Double) -> Double {
+        // Each lane carries one channel through both delays in sample order.
+        var z1 = SIMD2<Double>.zero, z2 = SIMD2<Double>.zero
+        mutating func process(_ x: SIMD2<Double>) -> SIMD2<Double> {
             let y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
             z2 = b2 * x - a2 * y
@@ -482,16 +483,15 @@ final class LoudnessMeter {
     private static let highPass = Biquad(b0: 1, b1: -2, b2: 1, a1: -1.99004745483398, a2: 0.99007225036621)
     private static let blockFrames = 4_800
     fileprivate struct State {
-        private var leftShelf = shelf, leftHighPass = highPass
-        private var rightShelf = shelf, rightHighPass = highPass
+        private var stereoShelf = shelf, stereoHighPass = highPass
         private var sum = 0.0
         private var count = 0
 
         @inline(__always)
         mutating func process(left: Float, right: Float, into meter: LoudnessMeter) {
-            let l = leftHighPass.process(leftShelf.process(Double(left)))
-            let r = rightHighPass.process(rightShelf.process(Double(right)))
-            sum += l * l + r * r
+            let input = SIMD2(Double(left), Double(right))
+            let y = stereoHighPass.process(stereoShelf.process(input))
+            sum += y.x * y.x + y.y * y.y
             count += 1
             guard count == blockFrames else { return }
             meter.record(sum)
