@@ -8,6 +8,7 @@ chunk streams, AMF0 connect/releaseStream/FCPublish/createStream/publish, acknow
 """
 import socket, struct, subprocess, threading
 from bisect import bisect_left
+from operator import itemgetter
 from pathlib import Path
 
 import media
@@ -81,7 +82,7 @@ class Receiver:
         buffer = bytearray()
         arrival = 0
 
-        def need(n: int) -> bytes:
+        def need(n: int) -> bytearray:
             nonlocal arrival
             while len(buffer) < n:
                 chunk = s.recv(1 << 16)
@@ -92,7 +93,7 @@ class Receiver:
                 if self._window and self._received - self._acked >= self._window:
                     self._acked = self._received
                     self._send(s, 2, 3, 0, struct.pack('>I', self._received & 0xFFFFFFFF))
-            data = bytes(buffer[:n]); del buffer[:n]; return data
+            data = buffer[:n]; del buffer[:n]; return data
 
         self._received = self._acked = self._window = 0
         self._out_chunk = 128
@@ -108,7 +109,9 @@ class Receiver:
                 fmt, csid = first >> 6, first & 0x3F
                 if csid == 0: csid = 64 + need(1)[0]
                 elif csid == 1: low, high = need(2); csid = 64 + low + high * 256
-                st = streams.setdefault(csid, {'ts': 0, 'delta': 0, 'length': 0, 'type': 0, 'sid': 0, 'body': bytearray(), 'ext': False})
+                st = streams.get(csid)
+                if st is None:
+                    st = streams[csid] = {'ts': 0, 'delta': 0, 'length': 0, 'type': 0, 'sid': 0, 'body': b'', 'ext': False}
                 if fmt <= 2:
                     header = need(11 if fmt == 0 else 7 if fmt == 1 else 3)
                     ts = int.from_bytes(header[0:3], 'big')
@@ -123,16 +126,25 @@ class Receiver:
                     if st['ext']: need(4)
                     if not st['body']: st['ts'] += st['delta']  # fmt 3 starting a new message
                 take = min(in_chunk, st['length'] - len(st['body']))
-                st['body'] += need(take)
-                if len(st['body']) < st['length']: continue
-                body, st['body'] = bytes(st['body']), bytearray()
+                # The slice already owns its storage. Only fragmented messages
+                # need a second copy to append to the first chunk.
+                body = need(take)
+                if st['body']:
+                    st['body'].extend(body)
+                    body = st['body']
+                if len(body) < st['length']:
+                    st['body'] = body
+                    continue
+                st['body'] = b''
                 kind, ts = st['type'], st['ts']
                 if kind == 1: in_chunk = struct.unpack('>I', body[:4])[0] & 0x7FFFFFFF
                 elif kind == 5: self._window = struct.unpack('>I', body[:4])[0]
-                elif kind == 20: self._command(s, body)
+                elif kind == 20: self._command(s, bytes(body))
                 elif kind in (8, 9):
-                    flv.write(bytes([kind]) + len(body).to_bytes(3, 'big') + (ts & 0xFFFFFF).to_bytes(3, 'big')
-                              + bytes([(ts >> 24) & 0xFF]) + b'\x00\x00\x00' + body + struct.pack('>I', 11 + len(body)))
+                    # FLV stores the high timestamp byte after the low 24 bits.
+                    timestamp = ((ts & 0xFFFFFF) << 8) | ((ts >> 24) & 0xFF)
+                    header = struct.pack('>II3x', (kind << 24) | len(body), timestamp)
+                    flv.write(b''.join((header, body, struct.pack('>I', 11 + len(body)))))
                     if kind == 9 and len(body) > 5 and body[0] & 0x0F == 7 and body[1] == 1:
                         cts = int.from_bytes(body[2:5], 'big', signed=True)
                         self.video.append({'arrival_ns': arrival, 'pts_ms': ts + cts, 'bytes': len(body), 'key': body[0] >> 4 == 1})
@@ -183,35 +195,44 @@ class Receiver:
         capture = media.probe_capture(self.copy, short=packets <= media.MAX_PROBE_PACKETS)
         info = capture.info
         frames = media.decode_gray(self.copy)
-        ordered = sorted(self.video, key=lambda v: v['pts_ms'])
-        if len(frames) != len(ordered):
-            return {'error': f'decoded {len(frames)} frames but received {len(ordered)}'}
+        if len(frames) != len(self.video):
+            return {'error': f'decoded {len(frames)} frames but received {len(self.video)}'}
         header, events = parsed_stimulus if parsed_stimulus is not None else media.stimulus_log(stimulus)
         means, threshold = media.levels(frames, media.mask(header, info['video']['width'], info['video']['height']))
         del frames  # Release the raw video before decoding audio.
         if threshold is None: return {'error': 'stimulus square not visible in received stream'}
+        # Stable presentation order preserves receipt order for tied PTS.
+        ordered = sorted(self.video, key=itemgetter('pts_ms'))
+        first_arrival = ordered[0]['arrival_ns']
+        latencies, missed = self._latencies(ordered, means, threshold, events)
+        del ordered  # Drop the sort and matching scratch before decoding audio.
+        return {'frames_received': len(self.video), 'flips_measured': len(latencies), 'flips_missed': missed,
+                'glass_to_receiver_ms': media.summary(latencies),
+                'first_frame_after_start_ms': round((first_arrival - start_requested) / 1e6, 1) if start_requested else None,
+                'received': info, 'av_offset': media.capture_offset(capture, header, (means, threshold))}
+
+    @staticmethod
+    def _latencies(ordered, means, threshold, events):
+        if not events: return [], 0
         latencies, missed = [], 0
         first, last = ordered[0]['arrival_ns'] + 1_000_000_000, ordered[-1]['arrival_ns'] - 1_000_000_000
         # In presentation order, an earlier same-level frame with an equal or later
         # arrival wins every query the current frame could satisfy. Keep only new maxima.
-        arrivals = ([], [])
+        dark, light = [], []
         for frame, mean in zip(ordered, means):
-            records = arrivals[mean >= threshold]
+            records = light if mean >= threshold else dark
             arrival = frame['arrival_ns']
             if not records or arrival > records[-1]:
                 records.append(arrival)
         for event in events:
             t = event['t_ns']
             if not first <= t <= last: continue
-            records = arrivals[event['level'] == 'light']
+            records = light if event['level'] == 'light' else dark
             i = bisect_left(records, t)
             if i < len(records) and records[i] - t < 850_000_000:
                 latencies.append((records[i] - t) / 1e6)
             else: missed += 1
-        return {'frames_received': len(ordered), 'flips_measured': len(latencies), 'flips_missed': missed,
-                'glass_to_receiver_ms': media.summary(latencies),
-                'first_frame_after_start_ms': round((ordered[0]['arrival_ns'] - start_requested) / 1e6, 1) if start_requested else None,
-                'received': info, 'av_offset': media.capture_offset(capture, header, (means, threshold))}
+        return latencies, missed
 
 
 def calibrate(directory: Path, seconds: float = 8) -> dict:
