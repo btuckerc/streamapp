@@ -157,7 +157,8 @@ final class AudioMixer: @unchecked Sendable {
     static func readEchoBlock(at start: Int64, samples: [Float], positions: [Int64],
                               into block: inout [Float]) -> Bool {
         let capacity = positions.count
-        precondition(start >= 0 && capacity >= 480 && samples.count == capacity * 2 && block.count == 960)
+        precondition(start >= 0 && start <= Int64.max - 479)
+        precondition(capacity >= 480 && samples.count == capacity * 2 && block.count == 960)
         let slot = Int(start % Int64(capacity))
         let head = min(480, capacity - slot)
         return samples.withUnsafeBufferPointer { source in
@@ -165,13 +166,35 @@ final class AudioMixer: @unchecked Sendable {
                 block.withUnsafeMutableBufferPointer { output in
                     var complete = true
                     func copySpan(from index: Int, to offset: Int, count: Int) {
-                        let destination = output.baseAddress! + 2 * offset
-                        destination.update(from: source.baseAddress! + 2 * index, count: 2 * count)
+                        // One Int64 lane holds the bits of one stereo Float frame. Odd spans
+                        // can start 8 bytes off SIMD alignment. Raw unaligned loads and
+                        // storeBytes copy trivial bits without rebinding the arrays. Mutable
+                        // Array access ensures unique output storage even for a shared input.
+                        typealias Pair = SIMD2<Int64>
+                        let data = UnsafeRawPointer(source.baseAddress! + 2 * index)
+                        let tag = UnsafeRawPointer(tags.baseAddress! + index)
+                        let destination = UnsafeMutableRawPointer(output.baseAddress! + 2 * offset)
                         let first = start + Int64(offset)
-                        for i in 0..<count where tags[index + i] != first + Int64(i) {
-                            destination[2 * i] = 0
-                            destination[2 * i + 1] = 0
-                            complete = false
+                        var differences = Pair.zero
+                        var i = 0
+                        while i + 2 <= count {
+                            let byteOffset = i * 8
+                            // Both absolute positions are within start...start+479, even after wrap.
+                            let position = first &+ Int64(i)
+                            let actual = tag.loadUnaligned(fromByteOffset: byteOffset, as: Pair.self)
+                            let diff = actual ^ Pair(position, position &+ 1)
+                            differences |= diff
+                            let pcm = data.loadUnaligned(fromByteOffset: byteOffset, as: Pair.self)
+                            let clean = pcm.replacing(with: Pair.zero, where: diff .!= .zero)
+                            destination.storeBytes(of: clean, toByteOffset: byteOffset, as: Pair.self)
+                            i += 2
+                        }
+                        if differences != .zero { complete = false }
+                        if i < count {
+                            let valid = tags[index + i] == first + Int64(i)
+                            let bits = data.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)
+                            destination.storeBytes(of: valid ? bits : 0, toByteOffset: i * 8, as: UInt64.self)
+                            if !valid { complete = false }
                         }
                     }
                     copySpan(from: slot, to: 0, count: head)
