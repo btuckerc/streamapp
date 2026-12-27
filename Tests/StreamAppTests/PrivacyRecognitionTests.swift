@@ -61,6 +61,12 @@ struct PrivacyRecognitionTests {
         #expect(!detector.startsNewField("bW9yZQ=="))
     }
 
+    @Test func lowercasePrefixSurvivesAnOCRSpace() {
+        let line = "whsec " + "Nj2i6tCU7JkjgyUCL74R7nRnPOfVVxMB"
+        let found = detector.localizedOCRRanges(in: line, hidesPersonalInfo: false)
+        #expect(found.ranges.map { String(line[$0]) } == [line])
+    }
+
     @Test func keepsEmbeddedAssignmentsAndSignedQueryParameters() {
         for line in ["SAS_TOKEN=sv=2023-11-03&sr=b&sig=Abcdefghi%2BJKLMNopqrtuv%2Fghijklmn%2BAbcdEfghi%3D",
                      "DB_PASSWORD=duck&river=LongBlueTree", "TOKEN=a,b=c;d=e", "MAIL_PASS=x9a1"] {

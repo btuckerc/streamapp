@@ -153,8 +153,11 @@ struct SensitiveTextDetector {
         }
         // Compaction can fuse an entire command or prose prefix onto a real label.
         // Keep ambiguous split names (upper case, digits or punctuation) and split
-        // values after an operator, but leave ordinary leading words visible.
+        // values after an operator. Only trim before a clear assignment or
+        // option. An all-lowercase word can be a provider prefix which OCR
+        // separated from the rest of its key by reading '_' as a space.
         if let literal, literal > start, line[..<literal].last?.isWhitespace == true,
+           startsNewField(String(line[literal...])),
            !line[..<start].contains(where: { ":=".contains($0) }),
            line[start..<literal].allSatisfy({ $0.isLowercase || $0.isWhitespace }) {
             start = literal
