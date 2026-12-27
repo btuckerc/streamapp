@@ -35,9 +35,9 @@ def scan(video, means, events):
 def receiver(video, means, events, threshold=128):
     # Skip the listener and isolate latency from FFmpeg and file I/O.
     rx = object.__new__(rtmp.Receiver)
-    rx.video, rx.copy, rx.error = video, None, None
+    rx.video, rx.copy, rx.error, rx.audio = video, None, None, []
     return rx, patch.multiple(rtmp.media,
-        probe_capture=lambda p: rtmp.media.Capture(p, {'video': {'width': 1920, 'height': 1080}}, []),
+        probe_capture=lambda p, **kw: rtmp.media.Capture(p, {'video': {'width': 1920, 'height': 1080}}, []),
         decode_gray=lambda _: range(len(means)), stimulus_log=lambda _: ({}, events),
         mask=lambda *_: None, levels=lambda *_: (means, threshold),
         summary=lambda samples: samples, capture_offset=lambda *_: None)

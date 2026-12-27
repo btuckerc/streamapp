@@ -67,6 +67,14 @@ class CadenceTests(unittest.TestCase):
                 self.assertEqual(cadence.parse(ROWS * 2), tuple(sorted(x * 2) for x in EXPECTED))
                 self.assertEqual(lib.blood_thread_leave.call_count, len(counts))
 
+    def test_python_chunks_preserve_whitespace_keys_and_final_row(self):
+        raw = b'2.0,K_\r\nN/A,__ 1.0,__\t' * 8000 + b'-1.0,K_'
+        with patch.object(tones, '_library', None):
+            self.assertEqual(cadence.parse(raw),
+                             ([-1.] + [1.] * 8000 + [2.] * 8000, [-1.] + [2.] * 8000))
+            with self.assertRaises(ValueError):
+                cadence.parse(raw + b'\nbroken,K')
+
     def test_unusual_and_incomplete(self):
         with patch.object(cadence, '_CHUNK', len(ROWS)):
             for tail in (b'N/A,K__\n', b'4.000000,_K_\n', b'4.000000,K__', b'4e0,K\n',

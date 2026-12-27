@@ -6,6 +6,7 @@
 """
 import array, json, math, shutil, statistics, subprocess, time
 from bisect import bisect_left
+from collections import defaultdict
 from collections.abc import Sequence
 from operator import itemgetter
 from pathlib import Path
@@ -53,19 +54,66 @@ def facts(path: Path) -> dict:
     return probe_capture(path).info
 
 
-def probe_capture(path: Path) -> Capture:
-    info = json.loads(subprocess.check_output([FFPROBE, '-v', 'error', '-show_entries',
-        'format=duration,size,bit_rate:stream=index,codec_type,codec_name,profile,width,height,pix_fmt,color_space,'
-        'r_frame_rate,has_b_frames,sample_rate,channels,bit_rate,start_time', '-of', 'json', str(path)]))
+_ENTRIES = ('format=duration,size,bit_rate:stream=index,codec_type,codec_name,profile,width,height,pix_fmt,'
+            'color_space,r_frame_rate,has_b_frames,sample_rate,channels,bit_rate,start_time')
+MAX_PROBE_PACKETS = 4096
+
+
+def _short_probe(path):
+    """Collect metadata and cadence together, rejecting any truncated packet list."""
+    # FFprobe emits the packet array before stream metadata. Retain only
+    # timestamps by stream as JSON is decoded, then select the first video.
+    times, keys = defaultdict(list), defaultdict(list)
+
+    def collect(obj):
+        if 'stream_index' not in obj:
+            return obj
+        if 'pts_time' in obj:
+            index = obj['stream_index']
+            ts = float(obj['pts_time'])
+            times[index].append(ts)
+            if 'K' in obj['flags']:
+                keys[index].append(ts)
+        return None
+
+    try:
+        # One extra packet distinguishes a complete report from a truncated one.
+        raw = subprocess.check_output([
+            FFPROBE, '-v', 'error', '-read_intervals', f'%+#{MAX_PROBE_PACKETS + 1}',
+            '-show_entries', _ENTRIES + ':packet=stream_index,pts_time,flags:packet_side_data=',
+            '-of', 'json=compact=1', str(path)], stderr=subprocess.PIPE)
+        info = json.loads(raw, object_hook=collect)
+        if not isinstance(info, dict) or not isinstance(info.get('format'), dict):
+            return None
+        packets = info['packets']
+        if (not isinstance(packets, list) or len(packets) > MAX_PROBE_PACKETS
+                or any(p is not None for p in packets)):
+            return None
+        del info['packets']
+        video = next((s['index'] for s in info['streams'] if s['codec_type'] == 'video'), None)
+        return info, sorted(times[video]), sorted(keys[video])
+    except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
+        # Older FFprobe versions may not accept this field selection.
+        return None
+
+
+def probe_capture(path: Path, *, short=False) -> Capture:
+    combined = _short_probe(path) if short else None
+    if combined is not None:
+        info, pts, keys = combined
+    else:
+        info = json.loads(subprocess.check_output([FFPROBE, '-v', 'error', '-show_entries',
+                                                  _ENTRIES, '-of', 'json', str(path)]))
+        pts = []
     video = next((s for s in info['streams'] if s['codec_type'] == 'video'), None)
     audio = next((s for s in info['streams'] if s['codec_type'] == 'audio'), None)
     result = {'bytes': int(info['format'].get('size', 0)), 'duration_s': float(info['format'].get('duration', 0)),
               'bit_rate': int(info['format'].get('bit_rate', 0) or 0), 'video': video, 'audio': audio}
-    pts = []
     if video:
-        rows = subprocess.check_output([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                                        'packet=pts_time,flags', '-of', 'csv=p=0', str(path)])
-        pts, keys = cadence.parse(rows)
+        if combined is None:
+            rows = subprocess.check_output([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                            'packet=pts_time,flags', '-of', 'csv=p=0', str(path)])
+            pts, keys = cadence.parse(rows)
         num, den = (int(x) for x in video['r_frame_rate'].split('/'))
         period = den / num
         # Steady-state cadence skips the first second (the first frame interval is a start-up artifact).

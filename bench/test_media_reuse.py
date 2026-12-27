@@ -21,7 +21,7 @@ AUDIO = {'codec_type': 'audio'}
 
 def receiver(path, count):
     r = object.__new__(rtmp.Receiver)
-    r.copy, r.error = path, None
+    r.copy, r.error, r.audio = path, None, []
     r.video = [dict(pts_ms=i * 1000 / 30, arrival_ns=i * 33333333 + 40000000) for i in range(count)]
     return r
 
@@ -89,6 +89,42 @@ class MediaReuseTests(unittest.TestCase):
                     media.av_offset(self.path, self.log)
             decode.assert_not_called()
 
+    def test_short_probe_selects_first_video_and_sorts_pts_and_keys(self):
+        streams = [dict(AUDIO, index=0), dict(VIDEO, index=1), dict(VIDEO, index=2)]
+        packets = [
+            {'stream_index': 0, 'pts_time': '7', 'flags': 'K_'},
+            {'stream_index': 2, 'pts_time': '3', 'flags': 'K_'},
+            {'stream_index': 1, 'flags': 'K_'},
+            {'stream_index': 1, 'pts_time': '2', 'flags': 'K_'},
+            {'stream_index': 1, 'pts_time': '1', 'flags': '__'},
+            {'stream_index': 1, 'pts_time': '0', 'flags': 'K_'},
+        ]
+        info = {'streams': streams, 'format': {}}
+        with patch.object(subprocess, 'check_output', side_effect=[json.dumps(info), b'2,K_ 1,__ 0,K_']):
+            expected = media.probe_capture(self.path)
+        with patch.object(media, 'MAX_PROBE_PACKETS', len(packets)), patch.object(
+                subprocess, 'check_output', return_value=json.dumps(dict(info, packets=packets))) as probe:
+            self.assertEqual(media.probe_capture(self.path, short=True), expected)
+            probe.assert_called_once()
+            self.assertIn('%+#7', probe.call_args.args[0])
+
+    def test_short_probe_restarts_on_overflow_or_bad_packet_layout(self):
+        info = {'streams': [dict(VIDEO, index=0)], 'format': {}}
+        for trial in (subprocess.CalledProcessError(1, 'ffprobe'), b'{', json.dumps(info),
+                      json.dumps(dict(info, packets=[{'bad': 1}])),
+                      json.dumps(dict(info, packets=[{}] * 3))):
+            with self.subTest(trial=trial), patch.object(media, 'MAX_PROBE_PACKETS', 2), patch.object(
+                    subprocess, 'check_output', side_effect=[trial, json.dumps(info), b'1,K_ 0,__']) as probe:
+                self.assertEqual(media.probe_capture(self.path, short=True).times, [0., 1.])
+                self.assertEqual(probe.call_count, 3)
+
+    def test_large_receiver_uses_video_only_packet_scan(self):
+        r = receiver(self.path, 100)
+        r.audio = [(0, 0)] * media.MAX_PROBE_PACKETS
+        with patch.object(media, 'probe_capture') as probe, patch.object(media, 'decode_gray', return_value=[]):
+            r.latency(self.log, None)
+            probe.assert_called_once_with(self.path, short=False)
+
     def test_error_order(self):
         self.log.unlink()
         with patch.object(media, 'probe_capture') as probe, patch.object(media, 'decode_gray', return_value=[]):
@@ -125,8 +161,10 @@ class MediaReuseTests(unittest.TestCase):
                 self.assertEqual(result['received'], facts)
                 self.assertEqual(result['av_offset'], offset)
                 analyses = 2 if combined else 1
-                commands = [media.FFPROBE] * 2 + [media.FFMPEG] * 2
-                self.assertEqual([c.args[0][0] for c in run.call_args_list], commands * analyses)
+                standalone = [media.FFPROBE] * 2 + [media.FFMPEG] * 2
+                received = [media.FFPROBE] + [media.FFMPEG] * 2
+                commands = standalone + received if combined else received
+                self.assertEqual([c.args[0][0] for c in run.call_args_list], commands)
                 self.assertEqual(levels.call_count, analyses)
                 log.assert_called_once_with(self.log)
 

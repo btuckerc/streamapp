@@ -13,10 +13,25 @@ def parse(raw):
     # Retry the complete original text, including any previously accepted chunks.
     if isinstance(raw, bytes):
         raw = raw.decode(locale.getpreferredencoding(False))
-    rows = raw.split()
-    packets = [(float(pts), 'K' in flags) for pts, flags in
-               (r.split(',', 1) for r in rows if not r.startswith('N/A'))]
-    return sorted(p for p, _ in packets), sorted(p for p, k in packets if k)
+    # Split bounded groups of complete lines. Keep no per-packet tuple
+    # or full list of text rows for long recordings.
+    pts, keys = [], []
+    start = 0
+    while start < len(raw):
+        newline = raw.find('\n', start + 65536)
+        end = len(raw) if newline < 0 else newline + 1
+        for row in raw[start:end].split():
+            if row.startswith('N/A'):
+                continue
+            text, flags = row.split(',', 1)
+            value = float(text)
+            pts.append(value)
+            if 'K' in flags:
+                keys.append(value)
+        start = end
+    pts.sort()
+    keys.sort()
+    return pts, keys
 
 
 def _decode(raw):

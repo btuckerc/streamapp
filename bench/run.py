@@ -178,7 +178,8 @@ def trial(args, name: str, app: Path, scenario: str, rep: int, directory: Path) 
     parsed_stimulus = None
     if events.get('recording'):
         recording = Path(events['recording'])
-        capture = media.probe_capture(recording)
+        # The 30 fps / 48 kHz AAC workload produces about 77 packets per second.
+        capture = media.probe_capture(recording, short=session_seconds <= 45)
         result['recording'] = {'file': recording.name, **capture.info}
         if base != 'idle':
             parsed_stimulus = media.stimulus_log(stimulus_log)

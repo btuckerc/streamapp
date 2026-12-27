@@ -91,6 +91,13 @@ Apps alternate order between repetitions to cancel thermal and background drift.
 | A/V offset | Tone onset minus the dark→light video transition, per flip, in the recording and in the received stream | Positive means audio is late. The stimulus' own audio-output latency and the 33 ms capture quantisation are shared by both apps, so compare apps rather than absolute values. |
 | Output cadence and bitrate | `ffprobe` packet timestamps | Effective fps, gaps over 1.5 frame intervals, and the maximum frame interval (both after the first second), plus container bitrate. OBS's own skipped/lagged frame counters are kept in `app_stats`. |
 
+After the trial, recordings scheduled for up to 45 seconds and receiver
+captures with up to 4,096 observed packets request metadata and packet times
+in one FFprobe call. The probe asks for one extra packet to detect overflow.
+On overflow or an unsupported response it retries the separate metadata and
+video CSV probes. Longer trials and standalone file analysis use those
+separate probes directly. This affects offline processing time only.
+
 ### Limits
 
 - WindowServer CPU, `replayd`, `coreaudiod` and CPU package energy cannot be attributed to a process without root. The machine-wide deltas stand in for them.

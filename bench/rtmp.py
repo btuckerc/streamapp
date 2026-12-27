@@ -179,7 +179,8 @@ class Receiver:
         """Stimulus flip (display-link target time) → arrival of the first coded frame showing it."""
         if self.error: return {'error': self.error}
         if len(self.video) < 30: return {'error': f'only {len(self.video)} frames received'}
-        capture = media.probe_capture(self.copy)
+        packets = len(self.video) + len(self.audio)
+        capture = media.probe_capture(self.copy, short=packets <= media.MAX_PROBE_PACKETS)
         info = capture.info
         frames = media.decode_gray(self.copy)
         ordered = sorted(self.video, key=lambda v: v['pts_ms'])
