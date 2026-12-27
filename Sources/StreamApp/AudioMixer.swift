@@ -121,8 +121,16 @@ final class AudioMixer: @unchecked Sendable {
             }
         }
         guard let positions, !positions.isEmpty else { return }
-        for i in 0..<head { positions[slot + i] = start + Int64(i) }
-        for i in head..<count { positions[i - head] = start + Int64(i) }
+        // The wrapped tail ends at or before slot because count <= capacity.
+        precondition(slot + head <= positions.count)
+        let base = positions.baseAddress!
+        let destination = base + slot
+        // The checked end above bounds every timestamp, so the loops can vectorize.
+        for i in 0..<head { destination[i] = start &+ Int64(i) }
+        if head < count {
+            let next = start + Int64(head)
+            for i in 0..<(count - head) { base[i] = next &+ Int64(i) }
+        }
     }
 
     /// Separate routing: reference audio never enters the broadcast system bus.
