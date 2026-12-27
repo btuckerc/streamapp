@@ -136,13 +136,25 @@ final class PrivacyMotionTracker: @unchecked Sendable {
     private var previewing = false
     private var candidates: [(dy: Int, score: Float)] = []
     private var cached: (epoch: UInt64, sequence: UInt64, revision: UInt64, preview: Bool, stale: Bool, plan: PrivacyTimeline.Plan)?
+    // The endpoints are immutable for every output tick in the same bracket.
+    // Retain just the tile runs, never a reference to a capture pool buffer.
+    private var bracket: (epoch: UInt64, first: UInt64, last: UInt64, runs: [CGRect])?
+    func changes(from first: ScreenFrame, to last: ScreenFrame) -> [CGRect] {
+        lock.lock(); defer { lock.unlock() }
+        if let c = bracket, c.epoch == first.epoch, c.first == first.sequence, c.last == last.sequence {
+            return c.runs
+        }
+        let runs = changedTiles(first.buffer, last.buffer, in: first.geometry.bounds)
+        bracket = (first.epoch, first.sequence, last.sequence, runs)
+        return runs
+    }
     private var cachedEpoch: UInt64?
     init() {
         motion.reserveCapacity(64); candidates.reserveCapacity(64)
     }
     func reset() {
         lock.lock(); defer { lock.unlock() }
-        motion.removeAll(keepingCapacity: true); velocity.removeAll(keepingCapacity: true); offsets.removeAll(keepingCapacity: true); cached = nil
+        motion.removeAll(keepingCapacity: true); velocity.removeAll(keepingCapacity: true); offsets.removeAll(keepingCapacity: true); cached = nil; bracket = nil
     }
     /// `stale`: a preview whose evidence passed its deadline plans differently for the same frame and evidence.
     func plan(frame: ScreenFrame, revision: UInt64, preview: Bool, stale: Bool = false, build: () -> PrivacyTimeline.Plan) -> PrivacyTimeline.Plan {

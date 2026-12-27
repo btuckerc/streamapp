@@ -58,25 +58,28 @@ struct PrivacyEvaluation {
             let scene = try render(scenario)
             let scans = recognize(scene, scenario: scenario)
             // A no-cover positive control guards against accidentally empty ground truth.
-            let positive = metrics(scene, scans: [], policy: "none", delay: 0.5, name: scenario.name)
+            let positive = metrics(scene, scans: [], policy: "none", delay: PrivacyTimeline.delay, name: scenario.name)
             #expect(positive.leakFrames > 0, "Ground truth positive control failed for \(scenario.name)")
-            for delay in [0.5] {
-                for policy in ["current", "boxesOnly", "replacement"] {
+            let sweep = ProcessInfo.processInfo.environment["STREAMAPP_PRIVACY_DELAYS"]?
+                .split(separator: ",").compactMap { Double($0) }.filter { $0 > 0 && $0 <= Double(Self.tail) / Double(Self.fps) }
+            if let sweep { try #require(!sweep.isEmpty, "No valid delays in requested sweep") }
+            for delay in sweep ?? [PrivacyTimeline.delay] {
+                for policy in (sweep == nil ? ["current", "boxesOnly", "replacement"] : ["replacement"]) {
                     rows.append(metrics(scene, scans: scans, policy: policy, delay: delay, name: scenario.name))
                 }
             }
             // Keep completed scenarios if a long evaluation is interrupted.
             try encoder.encode(rows).write(to: URL(fileURLWithPath: output), options: .atomic)
             // The replacement's first leak, else the middle frame.
-            let worst = metrics(scene, scans: scans, policy: "replacement", delay: 0.5, name: scenario.name).firstLeak
+            let worst = metrics(scene, scans: scans, policy: "replacement", delay: PrivacyTimeline.delay, name: scenario.name).firstLeak
             let shown = worst ?? scenario.duration / 2
-            try writePNG(scene: scene[shown], covers: covers(scene, shown, scans: scans, policy: "replacement", delay: 0.5),
+            try writePNG(scene: scene[shown], covers: covers(scene, shown, scans: scans, policy: "replacement", delay: PrivacyTimeline.delay),
                 name: scenario.name)
         }
         try encoder.encode(rows).write(to: URL(fileURLWithPath: output), options: .atomic)
         print("scenario policy delay leakF leakCF benign% area-mean/max excess-mean/max tracking-cpu-avg/wall-p95/p99-ms rects")
         for r in rows {
-            print(String(format: "%@ %@ %.1f %d %d %.3f %.5f/%.5f %.5f/%.5f %.4f/%.4f/%.4f %d",
+            print(String(format: "%@ %@ %.2f %d %d %.3f %.5f/%.5f %.5f/%.5f %.4f/%.4f/%.4f %d",
                 r.scenario as NSString, r.policy as NSString, r.delay, r.leakFrames, r.leakCharFrames,
                 r.benignCovered * 100, r.meanArea, r.maxArea, r.meanExcess, r.maxExcess,
                 r.trackingCPUAvgMS, r.trackingWallP95MS, r.trackingWallP99MS, r.maxRectangles))
@@ -192,8 +195,8 @@ struct PrivacyEvaluation {
             Scenario(name: "hide-unhide", duration: 96) { i in
                 Layout(lines: lines, alpha: (40..<55).contains(i) ? 0 : 1, listed: !(40..<55).contains(i))
             },
-            Scenario(name: "deadline-before", duration: 96, completion: 0.499) { _ in Layout(lines: lines) },
-            Scenario(name: "deadline-after", duration: 96, completion: 0.501) { _ in Layout(lines: lines) },
+            Scenario(name: "deadline-before", duration: 96, completion: PrivacyTimeline.delay - 0.001) { _ in Layout(lines: lines) },
+            Scenario(name: "deadline-after", duration: 96, completion: PrivacyTimeline.delay + 0.001) { _ in Layout(lines: lines) },
             Scenario(name: "wide-interior-only", duration: 96, failed: [4, 5, 6, 7]) { i in
                 Layout(lines: (33..<55).contains(i) ? [(Self.key, true)] : [("ordinary prose", false)])
             }
@@ -518,7 +521,8 @@ struct PrivacyEvaluation {
     }
 
     private func writePNG(scene: SceneFrame, covers: [CGRect], name: String) throws {
-        let url = URL(fileURLWithPath: "/tmp/privacy-eval-\(name).png")
+        let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["STREAMAPP_PRIVACY_EVAL"]!).deletingLastPathComponent()
+        let url = directory.appendingPathComponent("privacy-eval-\(name).png")
         let image = CIImage(cvPixelBuffer: scene.frame.buffer); let ci = CIContext()
         guard let source = ci.createCGImage(image, from: CGRect(x: 0, y: 0, width: Self.width, height: Self.height)),
               let context = CGContext(data: nil, width: Self.width, height: Self.height, bitsPerComponent: 8,
