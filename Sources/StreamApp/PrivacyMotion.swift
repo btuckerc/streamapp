@@ -222,38 +222,59 @@ final class PrivacyMotionTracker: @unchecked Sendable {
     /// Dense gain/offset match of patch rows `first..<end` at `(x, y)` over every other column, then per
     /// 32-column block.
     @_optimize(speed)
-    private func verify(_ patch: PrivacyRowPatch, _ p: UnsafePointer<UInt8>, _ stride: Int, x: Int, y: Int, rows first: Int, _ end: Int) -> Bool {
-        let w = patch.width
+    static func verify(_ a: UnsafePointer<UInt8>, width w: Int, _ p: UnsafePointer<UInt8>, _ stride: Int,
+                       x: Int, y: Int, rows first: Int, _ end: Int) -> Bool {
         guard end > first else { return false }
-        return patch.bytes.withUnsafeBufferPointer { buffer in
-            let a = buffer.baseAddress!
-            var sa = 0, sb = 0, aa = 0, bb = 0, ab = 0
+        var sa = 0, sb = 0, aa = 0, bb = 0, ab = 0
+        for row in first..<end {
+            let line = p + (y + row) * stride + x, source = a + row * w
+            // On little-endian Macs the low bytes of eight UInt16s are columns 0, 2, …, 14.
+            // Only load complete groups. Reduce at most 65,536 samples at once so even
+            // the sum of 255² products fits UInt32, independently of the patch dimensions.
+            var column = 0
+            while w - column >= 16 {
+                let stop = column + min(w - column, 131_072)
+                var u = SIMD8<UInt32>.zero, v = u, uu = u, vv = u, uv = u
+                repeat {
+                    let av = alternateBytes(source + column)
+                    let bv = alternateBytes(line + column)
+                    u &+= av; v &+= bv
+                    uu &+= av &* av; vv &+= bv &* bv; uv &+= av &* bv
+                    column += 16
+                } while stop - column >= 16
+                sa += Int(u.wrappedSum()); sb += Int(v.wrappedSum())
+                aa += Int(uu.wrappedSum()); bb += Int(vv.wrappedSum()); ab += Int(uv.wrappedSum())
+            }
+            while column < w {
+                let av = Int(source[column]), bv = Int(line[column])
+                sa += av; sb += bv; aa += av * av; bb += bv * bv; ab += av * bv
+                column += 2
+            }
+        }
+        let count = Double(((w + 1) / 2) * (end - first))
+        let va = Double(aa) - Double(sa) * Double(sa) / count, vb = Double(bb) - Double(sb) * Double(sb) / count
+        let cov = Double(ab) - Double(sa) * Double(sb) / count
+        guard va > count, vb > count, cov > 0, cov / (va * vb).squareRoot() >= Double(Self.denseMatch) else { return false }
+        let gain = Float(cov / va), offset = Float((Double(sb) - cov / va * Double(sa)) / count)
+        let limit = Self.blockResidual * Float((vb / count).squareRoot())
+        for start in Swift.stride(from: 0, to: w, by: 32) {
+            let stop = min(w, start + 32)
+            var residual: Float = 0
             for row in first..<end {
                 let line = p + (y + row) * stride + x, source = a + row * w
-                for column in Swift.stride(from: 0, to: w, by: 2) {
-                    let av = Int(source[column]), bv = Int(line[column])
-                    sa += av; sb += bv; aa += av * av; bb += bv * bv; ab += av * bv
+                for column in Swift.stride(from: start, to: stop, by: 2) {
+                    residual += abs(Float(line[column]) - gain * Float(source[column]) - offset)
                 }
             }
-            let count = Double(((w + 1) / 2) * (end - first))
-            let va = Double(aa) - Double(sa) * Double(sa) / count, vb = Double(bb) - Double(sb) * Double(sb) / count
-            let cov = Double(ab) - Double(sa) * Double(sb) / count
-            guard va > count, vb > count, cov > 0, cov / (va * vb).squareRoot() >= Double(Self.denseMatch) else { return false }
-            let gain = Float(cov / va), offset = Float((Double(sb) - cov / va * Double(sa)) / count)
-            let limit = Self.blockResidual * Float((vb / count).squareRoot())
-            for start in Swift.stride(from: 0, to: w, by: 32) {
-                let stop = min(w, start + 32)
-                var residual: Float = 0
-                for row in first..<end {
-                    let line = p + (y + row) * stride + x, source = a + row * w
-                    for column in Swift.stride(from: start, to: stop, by: 2) {
-                        residual += abs(Float(line[column]) - gain * Float(source[column]) - offset)
-                    }
-                }
-                if residual > limit * Float(((stop - start + 1) / 2) * (end - first)) { return false }
-            }
-            return true
+            if residual > limit * Float(((stop - start + 1) / 2) * (end - first)) { return false }
         }
+        return true
+    }
+
+    @inline(__always)
+    private static func alternateBytes(_ p: UnsafePointer<UInt8>) -> SIMD8<UInt32> {
+        let pairs = UnsafeRawPointer(p).loadUnaligned(as: SIMD8<UInt16>.self)
+        return SIMD8<UInt32>(truncatingIfNeeded: pairs) & SIMD8<UInt32>(repeating: 255)
     }
     /// The vertical shift at which `patch`, expected at `origin`, appears in `frame` with at least a fifth of
     /// its rows (and 3) inside `clip`, so text scrolling past a window edge stays found. Several equal
@@ -285,7 +306,10 @@ final class PrivacyMotionTracker: @unchecked Sendable {
         let lo = top - y - (h - minimum), hi = bottom - y - minimum
         guard lo <= hi, patch.values.count >= 16 else { return nil }
         func accept(_ dy: Int) -> Bool {
-            verify(patch, p, stride, x: x, y: y + dy, rows: max(0, top - y - dy), min(h, bottom - y - dy))
+            patch.bytes.withUnsafeBufferPointer { buffer in
+                Self.verify(buffer.baseAddress!, width: patch.width, p, stride, x: x, y: y + dy,
+                            rows: max(0, top - y - dy), min(h, bottom - y - dy))
+            }
         }
         /// The candidate nearest `center` among new shifts `a...b` (and `c...d`) that passes the dense check.
         func search(_ center: Int, _ a: Int, _ b: Int, _ c: Int = 1, _ d: Int = 0) -> Int? {
