@@ -101,7 +101,7 @@ class MediaBuildTests(unittest.TestCase):
 
         read = Mock(side_effect=modules[:3] + [("", list(builder["SYNTH_ABI"]))])
         with patch.dict(build.__globals__, module=read, check_header=Mock()), \
-                patch("subprocess.check_output", return_value="blood 0.0.23"), \
+                patch("subprocess.check_output", return_value="blood 0.0.24 (local)"), \
                 patch("subprocess.run", side_effect=compile_stub), patch("ctypes.CDLL") as load:
             lib = load.return_value
             lib.blood_thread_enter.return_value = 0
@@ -110,6 +110,23 @@ class MediaBuildTests(unittest.TestCase):
                 build(args)
             lib.blood_thread_leave.assert_called_once_with()
             self.assertEqual(output.read_bytes(), b"original")
+
+    def test_unverified_toolchain_preserves_output(self):
+        tree = self.root / "tree"
+        tree.mkdir()
+        output = self.root / "media.so"
+        output.write_bytes(b"original")
+        build = builder["build"]
+        args = SimpleNamespace(streamapp=tree, winstream=tree, twitch_dvr=tree, output=output,
+                               photo_caliper=None, synth_analyzer=None)
+        for version in ("blood 0.0.25", "blood 0.0.240", "other 0.0.24", ""):
+            read = Mock(side_effect=[("", [name]) for name in ("verify", "clear", "pat")])
+            with self.subTest(version=version), patch.dict(build.__globals__, module=read), \
+                    patch("subprocess.check_output", return_value=version), patch("subprocess.run") as compile_cmd:
+                with self.assertRaisesRegex(ValueError, "expected Blood"):
+                    build(args)
+                compile_cmd.assert_not_called()
+                self.assertEqual(output.read_bytes(), b"original")
 
     def test_failed_thread_entry(self):
         lib = Mock()

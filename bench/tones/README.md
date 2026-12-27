@@ -5,7 +5,9 @@ To opt in, set `STREAMAPP_TONES_LIB` before starting either tool to the
 absolute path of your own trusted build. Unset it to disable acceleration.
 The normal app build and Swift package have no dependency on this directory.
 
-From the checkout root with Blood 0.0.23 on PATH, run these synthetic checks.
+From the checkout root with Blood 0.0.24 or 0.0.23 on PATH, run these synthetic checks.
+On Linux x86-64 the 0.0.24 build took 88,168 bytes versus 92,184 with
+0.0.23 for the same source at `4590e61`.
 The temporary directory can be removed after use.
 
 ```sh

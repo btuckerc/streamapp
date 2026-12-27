@@ -149,7 +149,8 @@ Readings:
 ## Optional shared Blood library on Linux
 
 For a Linux host running all three offline tools, use Python 3.9+ and
-Blood 0.0.23 on PATH. Supply trusted, pinned source trees and an output
+Blood 0.0.24 on PATH. The builder still accepts 0.0.23 for existing
+environments. Supply trusted, pinned source trees and an output
 in an existing directory outside every supplied tree. The builder loads native
 code to check symbols, so use the same trust standard as for running each
 tool. From the StreamApp root, adjust the two external paths below.
@@ -205,6 +206,12 @@ For the optional analyzers it also checks the generated C prototypes for
 `photo_caliper_sample_v1`, `lowpass`, `add_echo` and `synth_abi` as applicable.
 Synth Analyzer must report ABI 1 on a registered Blood thread. Additional
 exports receive symbol checks only. Rerun parity tests after changes.
+
+On Linux x86-64 with StreamApp `4590e61`, Winstream `61d957f`, Twitch DVR
+`12409b5`, Photo Caliper `227b289` and Synth Analyzer `4b6f191`, switching
+the compiler from 0.0.23 to 0.0.24 reduced the three-project library from
+141,336 to 133,224 bytes and the five-project library from 170,008 to
+161,896 bytes. Both retained their exported symbol sets.
 
 On Linux x86-64 with StreamApp `8c6914b`, Winstream `6ea7003`, Twitch DVR
 `fc7869f`, Photo Caliper `b56b81d` and Synth Analyzer `4dd21e1`, the five-way

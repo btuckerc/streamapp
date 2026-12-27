@@ -51,7 +51,7 @@ SYNTH_ABI = {
 
 
 def check_header(header, expected):
-    # Blood 0.0.23 emits one prototype per line. Ignore parameter names.
+    # Both supported Blood versions emit one prototype per line. Ignore parameter names.
     prototypes = dict(re.findall(r"^extern uint64_t (\w+)\((.*)\);$", header, re.M))
     for name, parameters in expected.items():
         actual = re.sub(r"(?<=[ *])\w+(?=,|$)", "", prototypes.get(name, ""))
@@ -115,8 +115,8 @@ def build(args):
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         work = Path(scratch)
         version = subprocess.check_output(["blood", "--version"], cwd=work, env=env, text=True)
-        if version.split()[:2] != ["blood", "0.0.23"]:
-            raise ValueError(f"expected Blood 0.0.23, got {version.strip()}")
+        if version.split()[:2] not in (["blood", "0.0.23"], ["blood", "0.0.24"]):
+            raise ValueError(f"expected Blood 0.0.23 or 0.0.24, got {version.strip()}")
         (work / "media.blood").write_text("\n".join(bodies), encoding="utf-8")
         (work / "package.blood").write_text(
             'Package { name: "media", version: "0.1.0", ffi: Ffi { symbols: '
