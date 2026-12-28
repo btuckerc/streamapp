@@ -2,6 +2,17 @@
 
 Record your screen or stream to Twitch from your Mac’s menu bar.
 
+## Which output should I use?
+
+| Goal | Output | Where the video goes |
+| --- | --- | --- |
+| Save a screen recording without connecting Twitch | **Record** | A local file on your Mac |
+| Check bitrate before going live | **Stream** with **Twitch test stream** enabled | Twitch Inspector receives video without a public broadcast |
+| Keep a local copy while live | **Both** with test mode off | A local file and the selected streaming service |
+
+For a local rehearsal, choose **Record**. Even a test stream sends video to Twitch.
+See [Twitch setup and testing](#twitch) for account and chat controls.
+
 ## Install
 
 The supported release install is for Apple silicon (arm64) Macs running macOS 26 or newer. Download the latest **StreamApp** ZIP from the [GitHub Releases](https://github.com/btuckerc/streamapp/releases/latest) page, then in Finder:
